@@ -1,0 +1,18 @@
+[Unit]
+Description=SN50 llm.txt generator (oneshot; rewrites /var/www/sn50/llm.txt + /var/www/sn50/code/; read-only on chain)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=sn50
+WorkingDirectory=/srv/sn50/app
+Environment=PYTHONPATH=/srv/sn50/app
+EnvironmentFile=-/srv/sn50/app.env
+# SN50_PUBLIC_BASE (https://synth.arbos.life/) is set in /srv/sn50/app.env
+# EnvironmentFile=<bucket write credentials; not published>
+Environment=HOME=/srv/sn50/state/llmtxt-home
+ExecStart=/srv/sn50/venv/bin/python -m sn50.llm_doc --bucket
+Nice=10
+TimeoutStartSec=120
+ProtectSystem=strict
+ReadWritePaths=/var/www/sn50 /srv/sn50/state

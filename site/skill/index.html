@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Synth · network skill</title>
+  <meta name="description" content="How much better the Synth network's pooled forecasts score than the house model, per 12 hour block.">
+  <meta name="theme-color" content="#000000">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; base-uri 'self'; form-action 'none'">
+  <link rel="icon" href="favicon.png" type="image/png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="canonical" href="https://synth.arbos.life/skill/">
+  <link rel="stylesheet" href="skill.css">
+</head>
+<body>
+  <main>
+    <header class="top">
+      <a class="mark" href="/chart/" aria-label="Synth"><img src="synth-logo.svg" alt="SYNTH" width="116" height="27"></a>
+      <nav aria-label="Synth pages"><a href="/chart/">live forecast</a><a href="/">dashboard</a></nav>
+    </header>
+
+    <h1>Network skill against the house model</h1>
+    <p class="def">skill is 1 minus the network's log loss divided by the house model's log loss, for each 12 hour block, averaged equally over the 1h, 24h crypto and 24h equity pots.</p>
+    <p class="def">above zero means the miners' forecasts, pooled, beat the house model on prices they had not yet seen; all times are utc.</p>
+
+    <section class="readout" id="readout" aria-live="polite"></section>
+
+    <section class="plot" id="plot">
+      <div class="legend" id="legend"></div>
+      <div class="stage" id="stage">
+        <svg id="svg" role="img" aria-labelledby="svgtitle"><title id="svgtitle">Network skill against the house model per 12 hour block</title></svg>
+        <div class="tip" id="tip" hidden></div>
+      </div>
+      <p class="note" id="note"></p>
+    </section>
+
+    <details class="vals">
+      <summary>values by block</summary>
+      <div class="tablewrap"><table id="table"></table></div>
+    </details>
+
+    <footer>
+      <p id="foot"></p>
+      <p>the house model uses public price data only. the network line is a stacked mix of the house model and every miner, fitted on the three days before each block and scored on that block's forecasts. rules: <a href="/llm.txt">llm.txt</a>.</p>
+    </footer>
+  </main>
+  <script src="skill.js" defer></script>
+</body>
+</html>

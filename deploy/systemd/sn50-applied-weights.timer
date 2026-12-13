@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the public applied-weights archive and BX pay leaderboard every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,22 @@
+[Unit]
+Description=SN50 public archive of applied weights and BX pay leaderboard
+After=network-online.target
+# Read-only with respect to the setter, scorer, validator, ingest and submit service. Never starts or stops them.
+
+[Service]
+Type=oneshot
+User=sn50
+Group=sn50
+WorkingDirectory=/srv/sn50/app
+Environment=PYTHONPATH=/srv/sn50/app
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/tmp/sn50-audit-home
+Environment=SN50_LAST_GOOD=/srv/sn50/setter/last_good.json
+EnvironmentFile=-/srv/sn50/app.env
+# EnvironmentFile=<bucket write credentials; not published>
+ExecStart=/srv/sn50/venv/bin/python tools/public_audit.py run
+Nice=10
+TimeoutStartSec=600
+ProtectSystem=strict
+ReadWritePaths=/var/www/sn50 /tmp/sn50-audit-home
+# last_good.json is read-only (ProtectSystem allows this). No write path under /srv/sn50/setter.

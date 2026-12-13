@@ -1,0 +1,4 @@
+[Slice]
+CPUQuota=1600%
+MemoryMax=32G
+CPUWeight=100

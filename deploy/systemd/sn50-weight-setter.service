@@ -1,0 +1,38 @@
+[Unit]
+Description=SN50 BX weight setter (dry-run unless SETTER_MODE=live and the ARMED file exists; no chain writes in dry-run)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sn50setter
+Group=sn50setter
+WorkingDirectory=/srv/sn50/setter/app
+Environment=PYTHONPATH=/srv/sn50/setter/app
+Environment=PYTHONUNBUFFERED=1
+Environment=SETTER_DIR=/srv/sn50/setter
+Environment=SETTER_BX_LATEST=/srv/sn50/bx/data/latest.json
+Environment=SETTER_ARMED=/srv/sn50/setter/ARMED
+Environment=SETTER_WALLET_NAME=sn50
+Environment=SETTER_WALLET_HOTKEY=default
+# Wallet path is the process user's default bittensor directory (~/.bittensor/wallets).
+Environment=SETTER_WALLET_PATH=
+EnvironmentFile=-/srv/sn50/setter/setter.env
+ExecStart=/srv/sn50/venv/bin/python -m sn50.weight_setter
+Restart=always
+RestartSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+ReadWritePaths=/srv/sn50/setter
+ReadOnlyPaths=/srv/sn50/bx/data
+# The service user must also be able to read its own wallet under $HOME.
+
+[Install]
+WantedBy=multi-user.target

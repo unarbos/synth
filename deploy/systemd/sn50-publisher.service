@@ -1,0 +1,20 @@
+[Unit]
+Description=SN50 push validator: publisher
+After=network-online.target redis-server.service
+Wants=network-online.target
+
+[Service]
+User=sn50
+Group=sn50
+WorkingDirectory=/srv/sn50/app
+Environment=PYTHONPATH=/srv/sn50/app
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/srv/sn50/app.env
+ExecStart=/srv/sn50/venv/bin/python -m sn50.publisher
+Restart=always
+RestartSec=3
+Slice=sn50-publish.slice
+# EnvironmentFile=<bucket write credentials; not published>
+
+[Install]
+WantedBy=multi-user.target

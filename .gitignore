@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+venv/
+.venv/
+node_modules/
+.env
+.env.*
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.parquet
+*.key
+*.pem
+.DS_Store
+site/skill/skill.json

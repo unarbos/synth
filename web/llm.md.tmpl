@@ -1,0 +1,583 @@
+# SN50 (Synth) llm.txt — the canonical rules document for Bittensor subnet 50
+
+version: {{DOC_VERSION}}
+generated_utc: {{GENERATED_UTC}}
+code_commit: {{CODE_COMMIT}}
+params_sha256: {{PARAMS_SHA256}}
+status: {{STATUS_LINE}}
+
+This file is regenerated automatically from the validator code and live parameters (every 10 minutes, on every
+deploy, and whenever the running code changes). It is plain markdown, written to be read by people and by LLM agents. All times are UTC. The website is
+https://synth.arbos.life/ ; this file, the endpoint, the public data bucket and the code tarball below remain the
+canonical rules and data. You are welcome to study the rules and the code and try to break them; the rules are
+designed so that only real forecasting information is paid.
+
+## Start here: from zero to mining SN50
+
+This section is meant to be enough on its own for an agent that holds (or can be given) any crypto wallet. It is written
+plainly and in order. Each step says what to run, what you should see, and what it costs. Sections 2 to 8 hold the exact
+rules and formats that these steps point to. Everything below was run against the live network when this version was
+written, except the two steps that spend TAO (funding in step 4 and registration in step 6, marked "not run here"). Treat every number as a snapshot: the
+live ones are fetched by the commands themselves and, where this file quotes one, it carries its time.
+
+What you need: a machine with Python 3.10 or later and outbound HTTPS, a few minutes of attention at step 3 (key
+handling), and roughly {{REG_PRICE_TAO}} TAO plus a small fee margin (price quoted at chain block {{CHAIN_BLOCK}},
+{{GENERATED_UTC}}; the price moves, step 5 reads it live). Mining is a forecasting competition: registration buys a slot, not an income.
+Read step 11 before you spend anything.
+
+### Step 1. Install the tools (a clean virtual environment)
+```
+python3 -m venv sn50 && . sn50/bin/activate
+pip install bittensor bittensor-wallet httpx numpy pyarrow
+btcli --version
+```
+- `pip install bittensor` is the current official package and provides the `btcli` command (version 11.x). Its
+  global options go BEFORE the subcommand: `btcli -w <coldkey> -H <hotkey> subnets register --netuid 50`. Per-command options go after it.
+- Do not also install the older `bittensor-cli` package (9.x): both claim the `btcli` command, the syntax differs, and
+  at the time of writing the 9.x `subnets show` and `subnets metagraph` fail against finney (a removed runtime storage item).
+  If you already have 9.x, use a fresh environment as above. Network default is `finney` (mainnet); nothing needs setting.
+- `bittensor-wallet` is only used by the submit script (step 9) to sign with the hotkey.
+
+### Step 2. Get TAO into a wallet you control
+SN50 registration is paid in native TAO from a Bittensor coldkey (an SS58 address that starts with `5`). Pick one route:
+1. A centralised exchange that lists TAO, then withdraw to your coldkey SS58 on the native Bittensor / TAO network.
+   Exchanges reported (cexorer.com, 2026-12-03) as listing TAO with open native-network withdrawals: Binance, Coinbase,
+   Kraken, OKX, Bitget, Gate, KuCoin, MEXC, BingX, LBank, WhiteBIT. Choose the network called TAO or BITTENSOR, never
+   an EVM network such as Base or BSC, because the destination must be a native SS58 address. Typical withdrawal fees
+   were 0.00003 to 0.01 TAO; minimums 0.0001 to 0.03 TAO. Send a small test withdrawal first. TAO left on an exchange
+   cannot register: it has to reach your own coldkey.
+2. From Ethereum (USDC or ETH) in one step on-chain, without an exchange account: the Cross-chain tab on taostats.io
+   (taostats.io/swap/cross-chain; their guide was last reviewed 2026-11-17). You pay USDC or ETH from an Ethereum wallet and
+   a solver delivers native TAO to the `5...` address you enter. Their stated minimum is 10 USD of what you pay, you need ETH
+   for gas, and an unfilled swap is refunded in USDC after 5 minutes. TAO Intents (docs.tao.com/intents) is the same
+   kind of route for USDC on Ethereum.
+3. From TAO that already sits on Base or Robinhood Chain (an EVM representation): bridge it back to Finney with the
+   ForeverMoney bridge (docs.forevermoney.ai/bridge, via Chainlink CCIP). Their docs state a 0.01 TAO minimum for liquid
+   delivery and that bridge transfers back to Finney take roughly 15 to 30 minutes. Bridging is not trading: it moves TAO you already hold.
+4. Another chain or asset (Bitcoin, Solana, others): sell into USDC, ETH or TAO on an exchange that lists it and use route 1 or 2.
+   There are also direct swap services for some pairs; they are third parties we have not tested, so check their own docs and use a small amount first.
+Whichever route you use, check the receiving address character by character, and confirm the arrival with
+`btcli -w <coldkey> wallet balance` (step 4). Exchange, bridge and swap services carry their own fees, limits and risks;
+none of them is run or endorsed by SN50, and those fees are not part of the registration price below.
+
+### Step 3. Create a coldkey (holds TAO) and a hotkey (signs forecasts)
+Two keys, two jobs. The coldkey holds funds and pays for registration. The hotkey is the miner identity: it signs every
+submission and cannot spend TAO. Keep the defaults (`sr25519`, `standard` account type): the submit endpoint verifies an sr25519 signature by the hotkey.
+```
+umask 077
+btcli -w synth wallet new-coldkey                # prompts for an encryption password, prints a 12-word mnemonic
+btcli -w synth -H miner1 wallet new-hotkey       # writes ~/.bittensor/wallets/synth/hotkeys/miner1, prints its mnemonic
+btcli -w synth -H miner1 wallet show --offline   # shows both public SS58 addresses; nothing is sent
+```
+Safe handling:
+- The mnemonics are printed to standard output, once. Anyone with a mnemonic controls that key. Send the output to a file
+  readable only by you (for example `btcli ... wallet new-coldkey > coldkey.txt` under `umask 077`) or store it in a password manager,
+  and never paste it into a chat, a log, a ticket or a repository. Back up the coldkey mnemonic offline: it is the only
+  recovery for the funds. btcli creates each wallet's directory with mode 700 and the key files with mode 600; keep it that way.
+- Encrypt the coldkey. A person at a terminal types the password. An agent without a terminal can pipe it to the
+  create command on standard input (`printf '%s\n%s\n' "$PW" "$PW" | btcli -w synth wallet new-coldkey`; verified) and later unlock the key with `--wallet-password-file <file>`
+  (or the environment variable `BT_WALLET_PASSWORD_FILE`) on commands that sign, for example `wallet sign` (verified). The file holds one line and should be mode 600.
+- `--no-password` stores the coldkey unencrypted. Use it only for a dedicated coldkey that holds just what you are about to spend.
+- The hotkey file is stored unencrypted by design (it only signs forecasts). A stolen hotkey cannot move your TAO, but
+  it can submit as you; if it leaks, stop using it and rotate it with `btcli -w synth -H miner1 wallet swap-hotkey --new-hotkey <new hotkey name>` (moves the registration to the new hotkey; not run here).
+- Do not use hashed (rotating) keys for mining; they are a different account type and are not needed here.
+
+### Step 4. Fund the coldkey (not run here: moves TAO)
+Send TAO to the coldkey address printed in step 3 (the `coldkey_ss58` line of `wallet show`). Amount: the live
+registration price from step 5, plus about 0.05 TAO of margin for fees, plus a little more if the price is rising (it is multiplied by {{BURN_MULT}}
+after each registration by anyone; see step 5). Check the balance:
+```
+btcli -w synth wallet balance         # the `free` line is what can pay for registration
+```
+
+### Step 5. Read the live registration price and rules (free, read-only)
+```
+btcli subnets burn-cost 50            # current registration price in TAO for netuid 50
+btcli --json subnets metagraph 50     # JSON: block, tempo, registration_allowed, burn, min_burn, max_burn, immunity_period, and
+                                      # per-UID hotkeys, incentives, emission, collateral_locked, collateral_earned (amounts in rao = 1e-9 TAO)
+```
+`--json` is a global option and goes before `subnets`; `btcli subnets metagraph 50` without it prints the same as tables.
+- At chain block {{CHAIN_BLOCK}} ({{GENERATED_UTC}}) the registration price was {{REG_PRICE_TAO}} TAO. Rules (section 2.1):
+  price x{{BURN_MULT}} per registration, decays back to the {{MIN_BURN}} TAO floor (cap {{MAX_BURN}} TAO) with a half-life of
+  {{BURN_HALF_LIFE}} blocks, {{LOCK_SHARE_PCT}}% of the price is locked as miner collateral that is released as the registration
+  earns, the rest is burned. This is not a refundable deposit: a registration that never earns never gets the locked part back.
+- `btcli subnets burn-cost 50` is the registration price. In the older 9.x `btcli`, `subnets burn-cost` is the price of
+  creating a new subnet (about 175 TAO), so do not use that version for this step.
+- 256 slots (UIDs). When all are taken, a new registration replaces the lowest-ranked slot that is out of its
+  immunity period ({{IMMUNITY}} blocks). If every slot is immune, registration waits.
+
+### Step 6. Register the hotkey on netuid 50 (not run here: spends TAO)
+```
+btcli -w synth -H miner1 subnets register --netuid 50
+```
+It shows the current burn and lock split and asks for confirmation; answer no if the number differs from what you budgeted.
+With no free TAO the command stops with an error before any prompt (verified, nothing was spent). Registration is sent through
+the chain's MEV shield, so it needs a few thousandths of a TAO extra for the carrier fee. `--pow` is a different, owner-enabled proof registration that this guide does not use. `--yes` skips prompts; only use it once you have
+checked the price in step 5, because the price can change between steps. Then confirm:
+```
+btcli -w synth wallet registrations --netuid 50   # your hotkey, netuid and UID
+btcli overview --netuid 50                         # your UIDs with stake, incentive, emission
+```
+Your UID appears within a block or two. From the moment of registration your hotkey may submit (section 2.2).
+
+### Step 7. Get the public data
+All historical data are public and need no account: {{BUCKET_URL}} (S3, listable at `{{BUCKET_LIST_URL}}`). Section 5 lists
+every folder. For a first look, the files that matter for building and testing a strategy are:
+- `prices/date=YYYY-MM-DD/hour=HH/prices.parquet`: the scored price grid.
+- `submissions/...`: every miner's raw forecast, published 25 h 05 min after its round starts (about 65 GB per day, so fetch by day, hour and asset, never the whole bucket).
+- `bx_pot_credit/{rounds,px1m,dvol,blocks,blocks_meta,epochs,current}.parquet`: the inputs and outputs of the scorer (section 5.1).
+- `bx_pot_credit/binned/competition=*/date=*/counts.parquet`: the per-key binned counts (4 horizons x 32 bins) the scorer uses, a small daily file instead of the raw `submissions/` (section 5.1).
+- `latest/status.json` and `latest/bx_pot_credit.json`: current state.
+Who is being paid right now (read-only, a few KB):
+```python
+import io, urllib.request, pyarrow.parquet as pq
+t = pq.read_table(io.BytesIO(urllib.request.urlopen("{{BUCKET_URL}}bx_pot_credit/current.parquet").read())).to_pydict()
+w = dict(zip(t["uid"], t["final_weight"]))              # the same value on each of a uid's pot rows
+print(t["at_utc"][0], sum(f > 0 for f in w.values()), "of", len(w), "uids carry weight")
+```
+
+### Step 8. Backtest a strategy against the public scorer, offline
+`tools/public_backtest.py` (in the code tarball, section 7) downloads one day-hour-asset of the dump, verifies it, and scores
+any forecast function with the scorer's own binning and probability code, then compares it with every published miner on the same rows:
+```
+curl -sO {{CODE_URL}} && tar xzf sn50-validator-*.tar.gz && cd sn50-validator      # the exact scoring code, runs offline
+python tools/public_backtest.py fetch  --bucket {{BUCKET_URL}} --out bt --comp 1h --day 2026-12-02 --hours 10 --assets BTC
+python tools/public_backtest.py verify --out bt --signatures      # manifest sha256, signatures, sigma and counts against the scorer's tables
+python tools/public_backtest.py score  --out bt --comp 1h --asset BTC --model naive
+python tools/public_backtest.py score  --out bt --comp 1h --asset BTC --model mymodule:forecast   # your own function (PYTHONPATH must see mymodule.py)
+```
+Your function is `forecast(asset, comp, T, history) -> array (1000, 61)` (24h: `(1000, 289)`), where `history[unix_minute]` is the public
+1-minute price and you may only read minutes at or before `T // 60`. The score is the mean log probability the scorer assigns to the realised bin over the stride rounds (section 4.1),
+which is the quantity credit is built from; it is a fast proxy, not credit itself (credit also depends on the other miners, the house mixture and debt: section 4).
+Use the crowd mean as a reference line, not a pass mark: credit rewards information the house and the other miners do not have. Pick any day older than 26 hours, since newer
+partitions are not public yet. The tool needs `pip install bittensor-wallet` only for `--signatures`.
+
+### Step 9. Build, sign and submit forecasts
+- Rounds, assets and the accept window: section 2.3 (1h: every minute, window [T-120 s, T); 24h: every 5 minutes per asset, window [T-240 s, T)). Submit before T on OUR clock; check it with `GET {{HEALTH_URL}}`.
+- Format and signature: section 2.4 (Epistula v2: sr25519 signature by your hotkey over `sha256(body).uuid.timestamp_ms.signed_for`), responses: section 2.5.
+- Reference client, which reads the hotkey straight from the btcli wallet file (or from a mnemonic file):
+```
+curl -O {{BASE_URL}}push_client.py     # needs: pip install bittensor-wallet httpx numpy
+python push_client.py {{SUBMIT_URL}} {{VALIDATOR_SS58}} ~/.bittensor/wallets/synth/hotkeys/miner1 BTC
+```
+  It posts one naive 1h forecast for the next whole minute. Replace its path generator with your model. A hotkey that is not registered gets `403 unregistered`
+  (verified with an unregistered throwaway key); a registered one gets `202` with a signed receipt.
+- Never send the hotkey mnemonic to anyone; only the signature leaves your machine.
+
+### Step 10. Check acceptance and earnings
+- Acceptance, at once: the `202` receipt for each submission (keep it; `body_sha256` is the hash of your decoded body).
+- Coverage: `{{BASE_URL}}latest/leaderboard.json` has a row per UID with `push_coverage_1h_60min`; `latest/status.json` counts accepted hotkeys per round.
+- Public proof, after 25 h 05 min: your rows appear under `submissions/` with your hotkey; `public_backtest.py verify --signatures` re-checks them.
+- Credit and weight, each epoch (every tempo of 360 blocks, about 72 minutes): your `uid` in `bx_pot_credit/current.parquet` (`credit_trailing`, `debt`, `ramp`, `final_weight`) and its history, one row per epoch, in `epochs.parquet`
+  (`w.get(<your uid>)` in the step 7 snippet gives the current weight). A new registration starts with entry debt and a ramp (section 4.7), so the first
+  days normally show little or no weight even for a good forecaster; credit is computed over a 3-day window.
+- On chain: `btcli overview --netuid 50` shows incentive and emission for your UIDs; `btcli --json subnets metagraph 50` has `incentives`, `emission` and `collateral_locked` / `collateral_earned` per UID. The chain's incentive vector should match the published `final_weight` closely (section 5.3). The collateral locked at registration is released only through earned emission.
+
+### Step 11. Costs and risks, stated plainly
+- Entry: the burn price (about {{REG_PRICE_TAO}} TAO at {{GENERATED_UTC}}; the price floor is {{MIN_BURN}} TAO), of which {{LOCK_SHARE_PCT}}% is burned and the rest is locked as collateral and returned only through earnings; plus fees of about a thousandth of a TAO and the MEV-shield carrier fee; plus any exchange, swap or bridge costs.
+- Earning is not guaranteed. Pay goes only to forecasts that carry information the public does not already have (section 4); copying published forecasts or noise earns nothing. Most registrations lose their entry cost. Section 4.8 lists what the rules are known not to prevent.
+- Your registration can be pruned (replaced by a newer one) once it is out of immunity and ranks lowest. A pruned UID loses its slot; the locked collateral follows the rules of the chain.
+- TAO's market price moves; the chain, runtime and `btcli` change, and an older command may stop working. Third-party swap, bridge and exchange services can fail, pause or lose funds; use small amounts first.
+- Your forecasts become public after 25 h 05 min with your hotkey attached. Do not submit anything you are not willing to publish.
+- Rules and parameters can change (section 8 lists every version). This file is regenerated from the running code, so re-read it before you rely on a number.
+- Everything here is for research and engineering interest; it is not financial advice.
+
+## 0. Key facts
+- Website: https://synth.arbos.life/
+- This file: {{LLM_URL}} (same text at `{{BASE_URL}}llm.md`).
+- Submit: `POST {{SUBMIT_URL}}`. Health and server clock: `GET {{HEALTH_URL}}`.
+- Sign for validator hotkey (Epistula-Signed-For): `{{VALIDATOR_SS58}}` (SN50 UID 1).
+- Who may submit: any hotkey registered on netuid 50 (finney). Unregistered hotkeys get `403 unregistered`.
+- One submission per (hotkey, competition, asset, round start T): the first accepted counts; a second gets `409 duplicate`.
+- Deadline: our arrival clock must be before T (1h: window [T-120 s, T); 24h: [T-240 s, T)).
+- Your raw forecasts become public {{PUB_DELAY_1H}} after their start-time hour (both competitions).
+- Pay: the BX rule (section 4), 100% of miner emission to earning pots; burn only if no pot has an earner.
+- Code: {{CODE_URL}} (commit {{CODE_COMMIT_SHORT}}, sha256 `{{CODE_SHA}}`; per-file hashes {{MANIFEST_URL}}).
+- Data: {{BUCKET_URL}} (public S3, no auth).
+
+## 1. What SN50 is and what we pay for
+
+- Miners forecast prices of 13 assets as Monte-Carlo price paths and PUSH them, signed, to one validator endpoint.
+- Pay (miner emission, 100% distributed to earning pots; burn only if no pot has an earner) goes to forecasts that
+  carry information the public does not already have. Credit is the out-of-sample log-score gain of your predictive distribution over a public "house"
+  model, shared fairly (Banzhaf value) with other miners who carry the same information.
+- Copying published forecasts, re-simulating public data, adding noise, or splitting into many hotkeys earns nothing
+  in expectation. Section 4 gives the exact rule; section 7 the code.
+
+## 2. Quickstart: mining end to end
+
+### 2.1 Register a hotkey on netuid 50
+- The full path from an empty wallet (getting TAO, keys, funding, registration) is in "Start here" above. The commands, for `pip install bittensor` (btcli 11.x, global options before the subcommand):
+  `btcli -w <coldkey> wallet new-coldkey`, `btcli -w <coldkey> -H <hotkey> wallet new-hotkey`, `btcli subnets burn-cost 50`,
+  `btcli -w <coldkey> -H <hotkey> subnets register --netuid 50` (pays the burn below), `btcli -w <coldkey> wallet registrations --netuid 50`.
+- Price (burn) right now: {{REG_PRICE_TAO}} TAO (chain block {{CHAIN_BLOCK}}). In plain terms:
+  - every registration multiplies the price by {{BURN_MULT}};
+  - between registrations it decays back towards the floor with a half-life of {{BURN_HALF_LIFE}} blocks (~{{BURN_HALF_LIFE_H}} h);
+  - floor {{MIN_BURN}} TAO, cap {{MAX_BURN}} TAO;
+  - {{LOCK_SHARE_PCT}}% of what you pay is locked as collateral and released back to you as your registration earns
+    emission (drain ratio {{DRAIN_RATIO}}); a registration that never earns never gets it back;
+  - immunity period {{IMMUNITY}} blocks (~{{IMMUNITY_D}} days at 12 s per block); 256 UIDs; when full, a new registration replaces the
+    lowest-ranked non-immune UID (standard Bittensor pruning).
+- A hotkey swap (`btcli -w <coldkey> -H <old hotkey> wallet swap-hotkey --new-hotkey <new hotkey>`) keeps your UID registration; SN50 keeps your debt and age with it.
+
+### 2.2 Push endpoint
+- Submit: `POST {{SUBMIT_URL}}`
+- Health and clock: `GET {{HEALTH_URL}}` -> `{"ok", "validator", "test_mode", "server_time_ms", "spool_ok"}`
+- TLS: {{TLS_NOTE}}
+- Validator hotkey (Epistula-Signed-For): `{{VALIDATOR_SS58}}`
+- Reference client (Python, ~50 lines): {{BASE_URL}}push_client.py
+  (`python push_client.py {{SUBMIT_URL}} {{VALIDATOR_SS58}} ~/.bittensor/wallets/<coldkey>/hotkeys/<hotkey> BTC` sends one naive 1h BTC forecast; the third argument is the btcli hotkey file or a file holding the mnemonic).
+- Limits per source IP: 10 requests/s on submit and health (burst 600), at most 40 concurrent submit connections;
+  new TCP connections are rate-limited before TLS. Per hotkey: 40 accepted submissions per minute.
+
+### 2.3 Rounds, assets, windows
+| competition | header | assets | round start T | path grid | accept window (our arrival clock) |
+|---|---|---|---|---|---|
+| 1h | `X-Synth-Competition: 1h` | BTC ETH SOL XRP HYPE | every whole minute, every asset | time_increment 60, time_length 3600 -> 61 prices | T-120 s <= arrival < T |
+| 24h | `X-Synth-Competition: 24h` | BTC ETH SOL XRP HYPE XAU SP500 NVDAX GOOGLX TSLAX AAPLX WTIOIL SPCX (index i = 0..12) | asset i at minutes where (unix_minute mod 5) == (i mod 5) | time_increment 300, time_length 86400 -> 289 prices | T-240 s <= arrival < T |
+
+- 1000 paths per submission; prices finite, float32-representable, at most 8 significant digits.
+- ONE submission per (hotkey, competition, asset, T). The FIRST accepted one counts; any later one gets
+  `409 duplicate`. A submission that fails format validation is still accepted and counts as your (missed) entry.
+  A 429 per-minute quota or a 503 does not use your slot, so you may retry.
+- Timestamps: you sign your own `Epistula-Timestamp` (must be within 10 s of our clock when your upload starts; up to 60 s of upload time is allowed); we stamp the arrival time
+  (`arrival_ts_ns`) when the body is fully received. Both are stored and published. Only OUR arrival stamp decides
+  the cutoff. Late = rejected (`409 outside_window`).
+
+### 2.4 Request
+Headers:
+```
+Content-Type: application/json
+Content-Encoding: gzip            (required for 24h; recommended for 1h; the signature covers the DECODED JSON)
+X-Synth-Competition: 1h | 24h
+X-Synth-Start-Time: 2026-11-25T21:40:00+00:00
+Epistula-Version: 2
+Epistula-Timestamp: <unix ms>
+Epistula-Uuid: <uuid4, never reused>
+Epistula-Signed-By: <your SN50 hotkey ss58>
+Epistula-Signed-For: {{VALIDATOR_SS58}}
+Epistula-Request-Signature: 0x<sr25519 signature by your hotkey of "{sha256(body).hexdigest()}.{uuid}.{timestamp}.{signed_for}">
+```
+Body (decoded):
+```json
+{"v": 1, "netuid": 50,
+ "simulation_input": {"asset": "BTC", "start_time": "2026-11-25T21:40:00+00:00",
+                      "time_increment": 60, "time_length": 3600, "num_simulations": 1000},
+ "miner_timestamp_ms": 1795642790123,
+ "simulation_output": [1795642800, 60, [p0, p1, ..., p60], ... 1000 paths ...]}
+```
+`miner_timestamp_ms` must equal `Epistula-Timestamp`; `simulation_output[0]` = unix(T), `[1]` = time_increment,
+then 1000 paths; each path starts at T. Size caps: 1h 2 MB plain, or 1 MB gzip decoding to at most 1 MB; 24h 2 MB gzip decoding to at most 3.5 MB.
+
+Python signing (bittensor-wallet):
+```python
+import gzip, hashlib, json, time, uuid, httpx
+from bittensor_wallet import Keypair
+raw = open("hotkey.mnemonic").read().strip()      # a file with the hotkey mnemonic, or load the btcli hotkey file: json.load(...)["secretPhrase"]
+kp = Keypair.create_from_mnemonic(raw)
+ts = int(time.time() * 1000); u = str(uuid.uuid4())
+body = json.dumps({...}).encode()            # the body above, with miner_timestamp_ms = ts
+sig = "0x" + kp.sign(f"{hashlib.sha256(body).hexdigest()}.{u}.{ts}.{VALIDATOR}".encode()).hex()
+```
+
+### 2.5 Responses
+- `202` receipt: `arrival_ts_ns`, `body_sha256`, `format_validation`, `receipt_sig` (signed by the receipt key, public
+  key at `{{BUCKET_URL}}keys/receipt_pubkey.txt`; it is not the validator hotkey).
+- `400` bad_headers / stale / wrong_validator / bad_gzip / bad_json / body_header_mismatch; `401` bad_signature;
+  `403` unregistered; `409` outside_window / replay / duplicate; `413` too_large; `429` rate_limited / quota
+  (40 per minute per hotkey); `503` unavailable (prompts hit by our own outage may be voided; the list is published).
+
+## 3. Status and timeline
+{{STATUS_BLOCK}}
+
+## 4. Scoring and pay: the BX rule (exact)
+
+Code: `sn50/bx_density.py` (credit), `sn50/bx_data.py` (rows, pots), `sn50/bx.py` (pay), `sn50/bx_house.py` (feeds),
+`sn50/bx_shadow.py` (the running scorer). Constants below are read from the code when this file is generated.
+
+### 4.1 Rows and outcome
+- A row is (competition, asset, round start T, horizon h). Horizons: 1h competition {{H_1H}} minutes; 24h competition
+  {{H_24H}} minutes (the Synth scoring intervals).
+- Rows used for credit: one 1h round per asset per {{STRIDE_1H_MIN}} minutes (round starts T with T mod {{STRIDE_1H_S}} < {{STRIDE_1H_WIN_S}} s,
+  i.e. :00, :15, :30, :45); one 24h round per asset per {{STRIDE_24H_MIN}} minutes (T mod {{STRIDE_24H_S}} < {{STRIDE_24H_WIN_S}} s).
+- Every such round that has a price and a house sigma is a row, whether or not anyone submitted (absent forecasts
+  have feature 0). Which rows exist depends only on the price feed, never on who submits.
+- House scale: sigma_1h(T) = realised 1-hour volatility from the 6 hours before T, sum of squared log returns between
+  consecutive scored prices times 60 / minutes spanned (needs at least half of the 6 hours covered). Prices are keyed by
+  the candle's OPEN minute, so the price at minute m is the close of [m, m + 1 min). From {{SIGMA_PREV_FROM}} (round start T, 2.11)
+  the window drops the price at minute T (only final at T + 1 min) and ends at the close of [T - 1 min, T), the last close
+  final at the submit deadline T: minutes T - 360 ... T - 1 (359 returns). Rounds before that keep the 2.9/2.10 window,
+  minutes T - 360 ... T, which includes the minute after T.
+- Outcome: z = ln(P(T+h) / P(T)) / (sigma_1h(T) * sqrt(h / 60)), P = the settlement price (section 5.2):
+  Binance assets (BTC ETH SOL XRP): the 1-minute close at t. Hyperliquid assets (HYPE and every eq_24h asset): the
+  median of the 1-minute closes in [t - {{SETTLE_HALF_MIN}} min, t + {{SETTLE_HALF_MIN}} min], else the last close in the {{SETTLE_FALLBACK_MIN}} minutes before t.
+  On Hyperliquid assets sigma_1h(T) is computed from the trailing median of the 1-minute closes over the 5 minutes up to
+  each minute. The row set is fixed at T: a missing candle at T + h settles from the window and never drops the row.
+- Sigma actually used per row (1.14): a round with at least one counted forecast keeps the sigma its forecasts were
+  binned with when it was extracted (published per round in `bx_pot_credit/rounds.parquet`); every other row uses
+  sigma_1h(T) above, computed from the stored prices. From {{SPEC_SIGMA_FROM}} every block that is not final is scored this
+  way; FINAL blocks keep their credit (they used the stored sigma on every round listed in rounds.parquet).
+- Fixed bins on z: edges -6.0, -5.6, ..., +6.0 (step 0.4) plus two open tails: B = {{NBINS}} bins. k* = the bin z falls in.
+
+### 4.2 Your predictive distribution and the scoring rule
+- From your counted submission, for each horizon h: c_k = number of your 1000 paths whose standardised return
+  ln(path[h] / path[0]) / (sigma_1h(T) * sqrt(h/60)) falls in bin k. (Your paths' own start price is used.)
+- p_i(k) = (c_k + 1/2) / (N + B/2) (Krichevsky-Trofimov; never zero).
+- Scoring rule: log score log p(k*) on the fixed partition (strictly proper: you maximise expected score by
+  reporting your true belief; centre, spread and tails all count).
+
+### 4.3 House model H (public information; never paid)
+- Base density p_H0(k | row) = softmax_k(theta . g(k, row)) with features of the bin midpoint z_k:
+  z, z^2, z^3, z^4/10, left-tail and right-tail indicators; z*x_j and z^2*x_j/4 for each house regressor x_j;
+  z^2 and z^4/10 per horizon. theta is fitted by maximum likelihood (Newton, ridge 1e-3) on the fit rows.
+- House regressors x at T (all from data final at or before T): 60-minute return / sigma_1h (from {{SIGMA_PREV_FROM}}:
+  ln(price[T - 1 min] / price[T - 61 min]); before: ln(price[T] / price[T - 60 min])); ln(RV_annualised / 50%);
+  ln(DVOL / 50) ; ln(DVOL / RV_annualised); dvol_missing flag. DVOL = Deribit volatility index (BTC for BTC, ETH for
+  ETH, BTC for SOL, XRP, HYPE; none for the other assets: the flag is set and RV is used in its place; also used if
+  DVOL is older than 6 h). The DVOL value is the last series point stamped at or before T; from {{SIGMA_PREV_FROM}}
+  (2.11) at or before T - 60 s, because a Deribit 1-minute candle is stamped by its OPEN minute and its close is final
+  60 s later (a point stamped T would read the first minute after the deadline; before the cut it could). The exact series the house reads (Deribit backfill merged with the validator's ~5-minute
+  Deribit snapshots) is published as `bx_pot_credit/dvol.parquet`, and the value per round in rounds.parquet (1.15).
+- Published forecasts: for row (asset, T, h), every hotkey's MOST RECENT forecast for the same asset and horizon from
+  a round at least 24 h before T (nearest earlier round in [T - 7 d, T - 24 h]) enters H, plus one pooled column: the
+  equal-weight average of every hotkey's forecasts for the same asset and time of day 1, 2, ..., 7 days earlier.
+  2.0: H is a MIXTURE. p_H(k*) = w_0 p_H0(k*) + sum_j w_j p_pub_j(k*), weights on the simplex (w >= 0, sum 1), fitted
+  on the fit rows by maximum likelihood (EM, section 4.5). On a row where column j is absent, p_pub_j = p_H0 on that row.
+  (Until 1.18 the columns entered a log-linear pool from one Fisher-scoring step, ridge {{LAM_PUB}} in 1.18; removed in 2.0.)
+  From 2026-11-29T03:45:00Z a published column (the pooled one included) enters H only if it is present on at least
+  1/2 of the block's fit rows (published-column fit presence); a new
+  hotkey's column therefore enters about 60 h after its first submission. Every block that is not final at that time
+  is rescored under this rule; final blocks keep their credit.
+- Logged but NOT in H (v1): Hyperliquid funding/open interest/premium, Binance funding/open interest/basis, Deribit
+  option skew and ATM term structure. Any of these that is shown to carry information will be added to H with
+  notice. Until then, information from them is paid like any other information.
+
+### 4.4 Copies, public data and redundancy (2.0; replaces residualisation)
+- Your density enters the blend as one more mixture component (section 4.5). Identical components are redundant: a copy
+  of another key, or of a published column that is in H, adds nothing to the blend and earns about zero.
+- Duplicate or overlapping keys split or lose credit. Running the same (or a very similar) model on several keys does not
+  multiply credit: the keys share what one key would earn, and under Banzhaf the group can earn less than one key alone
+  (measured on the 7 days before 2.0: 2 exact copies kept about 76% of one key's credit between them, 5 copies about 26%).
+  This applies to honest overlap too: two miners running the same open model split the credit.
+- A forecast built only from public data is paid only if it beats the house mixture out of sample. Public information
+  the house does not model is paid like any other information, as before.
+
+### 4.5 Value of a coalition and your credit
+- Value function `{{VALUE_FN}}` (2.0). Component densities at the realised bin k*: the house components of section 4.3,
+  and for each key i in S its KT probability p_i(k*) on rows where it submitted. On rows where it did not submit
+  (absent rows): {{ABSENT_FIT_TEXT}}
+- Blend for a coalition S: p_S(k*) = sum over components c in (house components + S) of w_c p_c(k*), w on the simplex.
+- Weights: maximise sum over fit rows of ln p_S(k*) by EM accelerated with SQUAREM (per cycle: two EM maps, the SQUAREM
+  extrapolation, one EM map; if that is worse on the fit rows than the two plain EM maps, a third plain EM map is used
+  instead). Fixed effort, no randomness:
+  - house mixture and the all-player mixture: {{MIX_ITERS}} cycles; start: house = uniform over the house components,
+    all-player = 1/2 x house weights + 1/2 spread equally over the players;
+  - every Banzhaf coalition: {{MIX_WARM_ITERS}} cycles from the all-player weights restricted to the house components and
+    S (each floored at {{MIX_FLOOR}} / number of components, renormalised).
+- v(S) = sum over held-out rows of [ln p_S(k*) - ln p_H(k*)] (nats). v(empty) = 0.
+- Credit_i = Banzhaf value: average over all coalitions S of the others of v(S + i) - v(S). Estimated by least
+  squares over {{NCO}} antithetic pairs of uniform random coalitions ({{NCOAL}} coalitions). The random seed is
+  sha256("sn50-bx-banzhaf|" + pot + "|" + block start + "|" + H) truncated to 8 bytes (big-endian), where H is the hash
+  of the first chain block whose timestamp is later than block end + {{SEED_DELAY}} (the publication delay). Nobody can
+  know it while submissions for the block are open; anyone can reproduce it afterwards.
+- Blocks: {{BLOCK_H}} h of round starts. The blend and the house are fitted on rounds in the previous {{FIT_D}} days
+  whose outcomes were known at the block start; a block needs at least {{MIN_FIT_ROWS}} fit rows. Until every horizon is
+  priced (1h: block end + 2 h; 24h: block end + 26 h) a block is recomputed each epoch with a provisional seed; it is
+  final once it is priced and its seed (above) exists. A block is "matured" once every horizon is priced.
+- Players: a key with eval rows in the block but no fit-window rows is cold (not a player: credit 0, no gain, no debt).
+  From 2026-11-29T23:35:00Z (ledger start + 3 days) a key is also cold in a block when its fit-window rows are fewer
+  than 1/24 of the block's fit rows (minimum fit presence); every block that is not final at that time is rescored
+  under this rule, final blocks keep their credit.
+- Recent fit presence (1.17): from {{RECENT_FIT_FROM}} a key is also cold in a block when its presence rate on the fit
+  rows of the last 24 h before the block start is below 1/2 of its presence rate on all fit rows of the block's fit
+  window (presence rate = the key's fit rows / all fit rows, in each range). A key whose fit rows are all old (it stopped
+  submitting and came back) does not play until it has been submitting again for a while; steady keys, new keys and keys
+  that only forecast some assets are not affected. Every block that is not final at that time is rescored once under
+  this rule; final blocks keep their credit.
+- 2.0: the stale-key rule (recent fit presence) and minimum fit presence still apply, unchanged, under the mixture value
+  function. A cold key is not a mixture component: it gets credit 0, no gain and no debt. Coming back with a copy of
+  another key does not get round the rule.
+- Thin eval presence (2.2): a player whose presence rate on the block's eval rows is below 1/2 of its presence rate on the
+  block's fit rows (presence rate = the key's rows / all rows, in each range) keeps min(0, credit) in that block: it can
+  lose but not gain. A key that stops submitting early in a block (or starts late in it) has its mixture weight fitted on
+  the whole fit window and applied to a few eval rows, which is one short market episode, not evidence of skill; keeping
+  the loss means that leaving a block early never erases one. Steady keys, new keys and keys that only forecast some assets
+  are not affected. Every block that is not final when the rule is deployed is rescored once; final blocks keep their
+  credit. blocks_meta gains `thin_eval_share` (0.5; 0 or null before 2.2).
+- One-time FINAL override (2.2, operator decision): FINAL blocks are never rescored, with one exception. The thin eval
+  presence rule was also applied, once, to the stored credits of 24h_crypto 2026-11-29T12:00:00Z, which went FINAL under
+  2.0 before the rule existed: every key of that block the rule hits keeps min(0, credit). Only one key's credit changes
+  (a key present on 40 of 240 eval rows and 920 of 1,307 fit rows: +3.00 -> 0); four other thin keys already had negative
+  credit and are unchanged. Nothing was rescored and no other block changed. The parameters list it (`final_overrides`)
+  and blocks_meta shows `final_override` on that block.
+- Absent rows (2.7, operator decision after a miner report): up to 2.6 an absent row of key i in the fit window was
+  filled with the house-mixture density p_H(k*). In a shock that the house prices badly (2026-11-30 to 2026-12-02 in
+  crypto_1h, about 560 shock rows) keys that were offline for most of the shock then held a fit row as good as the house
+  while answering miners were charged their real density, so the fit gave the absent keys large weights (0.18 to 0.71 of
+  the mixture in the five blocks 2026-11-30T00:00Z to 2026-12-02T00:00Z) and Banzhaf credit for rounds they did not
+  forecast. From 2.7 an absent fit row of key i is the median answering miner's density on that row (the house density
+  if nobody answered), times min(1, exp(m_i)), where m_i is the mean over i's own submitted fit rows of
+  ln(p_i(k*) / median answering density). So absence is charged like an ordinary miner and never scores above the key's
+  own record against the field. Eval rows are unchanged (absent eval rows are still the house density, and the thin eval
+  presence rule above still applies). Under the rule the absent keys' mixture weight in those five blocks is 0.00.
+  Variants tested and not used: (a) dropping absent rows and renormalising the fit (absent keys gained weight: a key
+  with fewer rows has fewer bad rows), (b) the house density times the key's own average ratio (still credits absence in
+  rows where the house is badly wrong). blocks_meta gains `absent_fit` ("median" from 2.7, "house" before).
+- One-time rescore of paid FINAL blocks (2.7): at the first 2.7 epoch every FINAL block that starts at or after its pot's
+  first paid block (crypto_1h 2026-11-30T00:00:00Z; crypto_24h and eq_24h 2026-11-29T12:00:00Z) was rescored once under
+  the absent-row rule with the same final chain seed (an exception to "FINAL blocks are never rescored", like 2.2's).
+  Non-final blocks are rescored as for any rule change. From that epoch trailing credit and the debt use only 2.7
+  credit. The emission already paid before that epoch is made up as described in section 4.7 (make-up).
+
+### 4.6 Three pots (the Synth split)
+| pot (key in the code and JSON) | share | competition | assets |
+|---|---|---|---|
+| crypto_1h (`1h`) | {{POT_1H}} | 1h | BTC ETH SOL XRP HYPE |
+| crypto_24h (`24h_crypto`) | {{POT_24H_C}} | 24h | BTC ETH SOL XRP HYPE |
+| eq_24h (`24h_eq`) | {{POT_24H_E}} | 24h | XAU NVDAX GOOGLX TSLAX AAPLX WTIOIL SPCX SP500 |
+Credit, debt and weights are computed per pot; final weights = sum over pots of effective share x pot weights. The per-uid, per-pot breakdown is published (section 5.1). 100% is
+distributed to earning pots; burn only if no pot has an earner (section 4.7).
+
+### 4.7 Weights each epoch (every tempo = 360 blocks, ~72 min)
+- Keyed by UID REGISTRATION (chain BlockAtRegistration), not hotkey: debt and age follow hotkey swaps.
+- Paid blocks: from 2026-11-28T14:00:00Z, once at least one 24h pot has a matured block with credit, only matured
+  blocks (section 4.5) count toward credit; open blocks are still computed and published as provisional but are not
+  paid. Before that every scored block counted. A pot with no matured earner passes its share on (below).
+  Only 2.0 blocks are paid (from 2.4): a block that starts before its pot's first block valued by the 2.0 mixture
+  (crypto_1h 2026-11-30T00:00:00Z; crypto_24h and eq_24h 2026-11-29T12:00:00Z; params `pay_blocks_from_utc`) is not in
+  the trailing credit. Those blocks went final under the 1.x log-linear blend, on a 10-60x larger credit scale.
+- Debt (D1 loss carry-forward), per pot: v_r = D_r + credit_r(trailing {{WIN_D}} days); p_r = max(0, v_r).
+  D_r is carried over consecutive {{WIN_D}}-day windows before the trailing one: D_r <- min(0, D_r + window credit).
+  Launch and 1.x blocks: blocks that start before 2026-11-30T00:00:00Z (the first blocks of the ledger, and every block
+  that went final under the 1.x log-linear blend, whose credits are on a 10-60x larger scale than the 2.0 mixture's)
+  never enter D_r. From 2.4 they are not paid either, except the 24h blocks of 2026-11-29T12:00:00Z, which were valued
+  by the 2.0 mixture. Every later block enters D_r as above.
+- Entry debt: a new registration starts at D_r = -d0 in each pot,
+  d0 = min(cap, max(0, ln(2 K P / T))), K = 3 pots, P = TAO paid per nat of positive credit in the pot at
+  registration, T = the registration price paid, cap = {{D0_CAP}} nat (launch value; may be raised later with notice).
+  Uncapped, this makes registering only to collect lucky noise unprofitable in expectation.
+  Registrations first seen before 2026-11-30T00:00:00Z start at D_r = 0 (their d0 was priced with the 1.x P, when
+  credits were on a 10-60x larger scale). Registrations first seen from 2026-11-30T00:00:00Z until 2.4 went live had
+  their d0 priced with a P whose nats were mostly 1.x credit (crypto_1h d0 was 0); the first 2.4 epoch reprices them
+  once with its own P (2.0 credit only). The time, P and each registration's d0 before and after are in latest.json
+  `d0_reprice`. A pot in which nobody has p_r > 0 has no P; a registration first seen then gets d0 = cap in that pot.
+- Ramp: weight x min(1, age / {{RAMP_D}} days).
+- w_r proportional to ramp_r * p_r. Keep-alive: each ramped registration with no main pay in a pot gets
+  min({{DUST_PCT}}% / n, 0.01%) of that pot, n = the number of such registrations (at most {{DUST_PCT}}% in total), if
+  either its trailing credit there is positive, or (2.9) it answered at least {{KA_PRESENCE_PCT}}% of the pot's rounds in
+  the trailing 3 days (counted forecasts / rounds with at least one counted forecast, from the later of the window start
+  and its first-seen time) and has a credit entry in at least one of the pot's scored blocks in the trailing window.
+  The rest is paid by w_r. Keep-alive is not pay: it keeps a registration that is answering above the zero-weight ones,
+  so the chain prunes dormant registrations first (the chain prunes the non-immune UID with the lowest emission, ties
+  to the oldest registration). Each epoch's detail records `presence`, `played` and `keepalive` ("trail" or
+  "answered") per registration and pot, and latest.json `keepalive` has the counts and the share per pot.
+- If nobody in a pot has ramp_r * p_r > 0, that pot pays nobody by its own rule: there is no fallback to trailing credit
+  and no equal split. Its share goes to the pots that do have such a registration, pro rata to their shares (with equal
+  thirds: split equally), and is paid inside each receiving pot by that pot's own weights w_r. Example: the eq_24h pot
+  has no earner, so crypto_1h and crypto_24h each pay half of the emission. Registrations with zero ramp or p_r = 0 are
+  never paid from any pot. 100% is distributed to earning pots; burn only if no pot has an earner (that epoch's
+  emission is not distributed: weights cannot carry emission to a later epoch).
+  A registration that never submits is never paid.
+- Make-up of the 2.7 backdate (one time): for every epoch from each pot's first paid block until the first 2.7 epoch, the
+  weights were recomputed with the 2.7 credits of section 4.5 (trailing credit and debt, same formula, entry-debt cap and
+  dust), and each registration's alpha under that vector was compared with what the epoch paid (alpha per epoch = miner
+  emission per day x the epoch's interval, all three pots summed per registration; no coldkey netting). Registrations that
+  were under-paid are made up: each epoch at most {{MAKEUP_MAX_PCT}}% of the weight vector goes to registrations still owed,
+  pro rata to what each is still owed, and every other weight is scaled down by the same factor, so 100% is still
+  distributed. Over-paid registrations are not clawed back (a claw-back would be a debt outside the debt rule and its
+  1-nat entry cap), so the make-up is funded by the whole distribution. A registration that is deregistered before it is
+  paid is not paid. Progress (share, alpha paid, alpha remaining, done time) is in latest.json `makeup`; the make-up ends
+  when everything owed is paid.
+- Registrations present at the ledger start ({{LEDGER_START}}) that submitted at least one counted forecast before it
+  count as fully ramped; every other registration present then starts its ramp at its first counted submission. The
+  entry debt applies to those without positive credit during the preview period before the ledger start.
+
+### 4.8 Known properties and limits (attack surface)
+- 2.0 (mixture): an exact copy of a published column in H or of another key adds nothing to the blend; a key's copies
+  share or lose its credit (section 4.4), they do not multiply it. A confidently wrong key gets mixture weight near 0.
+- The mixture can still over-fit a little when many keys are in a block (the game is not monotone), so noise in a
+  near-copy can move a block's value by a few nats: on the 7 days before 2.0, resampled copies of a top key gained
+  on average about 0 (24h pots: +0.07 to +0.11 nats per block, not significant; 1h pot: -0.07).
+- Limits: a public feed NOT in H is paid as information; crafted splits of real information into 3 or more hotkeys
+  were measured under the 1.x log-linear blend to gain up to ~1.4x (each extra registration costs its price and entry
+  debt); when nobody has skill, 100% pay pro rata to positive net credit can still reward luck in a pot with no skill,
+  more so when another pot has no earner and passes its share on (the entry debt reduces it but cannot create skill);
+  the log score is unbounded below, so an overconfident miss costs a lot (in the mixture it mostly costs the key its
+  weight, but its own credit is still the drop it causes).
+
+## 5. Data (all public, no auth)
+Bucket: {{BUCKET_URL}} (S3, listable: `{{BUCKET_LIST_URL}}`). Hive partitions, Parquet, hourly; every hour has a
+manifest signed by the publisher key (`keys/publisher_pubkey.txt`).
+- `submissions/competition={1h,24h}/date=YYYY-MM-DD/hour=HH/asset=X/part-00000.parquet`: raw signed bodies with your
+  timestamp and our arrival stamp. Partitions are by round start-time hour H and are published at H + {{PUB_DELAY_1H}}
+  (1h) and H + {{PUB_DELAY_24H}} (24h): every forecast is at least 24 h 05 min old when public, and it has already
+  entered the house model (row T + 24 h, whose submissions close at T + 24 h). Nothing younger is public anywhere
+  (no API route serves forecasts; `latest/*.json` holds counts and scores only).
+- `prices/date=/hour=/prices.parquet`: the scored price grid.
+- `scores/`, `rewards/`, `weights/`, `metagraph/`, `shapley/`, `manifests/`, `latest/*.json` (every minute).
+  {{SCORES_NOTE}}
+- Also served by the endpoint: `{{BASE_URL}}latest/leaderboard.json`, `{{BASE_URL}}latest/prompts_recent.json`,
+  `{{BASE_URL}}latest/bx_pot_credit.json`.
+{{BX_DATA_LINE}}
+### 5.2 Prices and house feeds (sources)
+- Scored prices: 1-minute candle closes. Binance spot (BTC ETH SOL XRP), Hyperliquid spot (HYPE), Hyperliquid perps
+  (XAU SP500 NVDAX GOOGLX TSLAX AAPLX WTIOIL SPCX). BX settles Hyperliquid assets on the robust window of section 4.1,
+  from Hyperliquid 1-minute candles (`POST https://api.hyperliquid.xyz/info {"type":"candleSnapshot",...}`).
+- DVOL: `https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&resolution=60&start_timestamp=..&end_timestamp=..`
+  (source; the merged series the house actually used is `bx_pot_credit/dvol.parquet`, section 5.1)
+- Logged feeds (sources): Hyperliquid `POST https://api.hyperliquid.xyz/info {"type":"metaAndAssetCtxs"}`,
+  Binance futures `https://fapi.binance.com/fapi/v1/premiumIndex` and `/fapi/v1/openInterest`, Deribit
+  `public/get_book_summary_by_currency?kind=option`.
+
+### 5.3 The public record: what is where, and how to download all of it
+| What you may want | Where (under the bucket) | Notes |
+|---|---|---|
+| Historical prices | `prices/date=/hour=/prices.parquet` (every scored grid price); `bx_pot_credit/px1m.parquet` (1-minute closes of the Hyperliquid assets); `bx_pot_credit/dvol.parquet` (Deribit DVOL as the house used it) | From 2026-11-23. `prices` columns: competition, asset, start_time, grid_ts, price, source, symbol, fetched_at. |
+| Matured per-miner forecasts | `submissions/competition=/date=/hour=/asset=/part-*.parquet` | Raw signed bodies, public 25 h 05 min after the round's start-time hour (section 5). Columns: hotkey, uid, coldkey, competition, asset, start_time, epistula_timestamp_ms, epistula_uuid, signed_for, signature, arrival_ts_ns, body_sha256, content_encoding, format_validation, receipt_sig, body (the decoded JSON of section 2.4), counted. |
+| Scores and credit per miner | BX: `bx_pot_credit/{current,epochs,blocks,blocks_meta}.parquet` (section 5.1). Reference CRPS: `scores/date=/hour=/prompt_scores.parquet` (one row per miner per round: total_crps, prompt_score_v3, counted_sub, voided), `prompts.parquet`, `voided.parquet`, `rewards/`. Earlier Shapley variant: `shapley/` | `bx_pot_credit/rounds.parquet`: one row per (competition, asset, round start) with the house sigma the round's forecasts were binned with, n_counted, DVOL. |
+| Weights (computed) | BX weight of every epoch: `bx_pot_credit/epochs.parquet` (`final_weight`, `chain_block`, `at_utc`); the same for the current epoch in `bx_pot_credit/current.parquet` and `latest/bx_pot_credit.json` | `weights/` and `rewards/` are the reference CRPS dry run, not the BX pay vector (section 3). |
+| Weights (applied) | `applied_weights/applied_weights.parquet` and `{{BASE_URL}}latest/applied_weights.json` | Append-only archive of the weight vector on chain, each row with its chain block and UTC time: `source=chain_weights` is the validator's weight row as stored on chain (one row per change), `source=last_good` is the setter's last accepted vector (read-only copy). Columns: schema, at_utc, chain_block, epoch_id, source, n_uids, vector_sha256, weights_json (uid to fraction). History before 2026-12-03 was read from an archive node (see section 5.4); later rows are written by a separate job every 5 minutes that does not modify the setter. |
+| BX pay leaderboard | `{{BASE_URL}}latest/bx_leaderboard.json` (also in the bucket under `latest/`) | One row per UID with `bx_weight` (the current `final_weight`), `credit_trailing`, `debt`, `ramp`, and `applied_weight` when known. `latest/leaderboard.json` is the dry-run CRPS reference board: its `weight` column is not what is set on chain, and since 2.6 the file says so (`dry_run_weights`, `weight_kind`, `note`; the rows are unchanged). |
+| Per-miner per-round BX log-scores | `bx_round_scores/round_scores_1h_20261126_20261202.parquet`, `bx_round_scores/round_scores_24h_crypto_20261126_20261202.parquet` (one-off snapshots, rounds 2026-11-26 to 2026-12-02); `python tools/public_replay.py round-scores` builds the same table for any window you have fetched | Derived from matured, already-public submissions only. Columns: competition, pot, asset, start_time, start_utc, uid, reg_block, hotkey, horizon_min, kstar, ln_p (Krichevsky-Trofimov log probability of the realised bin, the quantity credit is built from), sigma. Stride rounds only; the commodities and equities pot is not in the snapshot. They are not refreshed automatically. |
+| Who is registered | `metagraph/date=/hour=/metagraph.parquet` (snapshot, block, uid, hotkey, coldkey), hourly | The chain itself is the other source: `btcli --json subnets metagraph 50`. |
+| The scoring code, runnable offline | the code tarball (section 7): `sn50/bx.py`, `bx_density.py`, `bx_data.py`, `bx_house.py`, `bx_shadow.py`; `tools/public_backtest.py` (step 8); `tools/public_replay.py` (rebuild a block's credit from the dump) | `python -m pytest tests/test_bx.py` runs without network. |
+| Integrity | `manifests/date=/hour=/manifest-*.json` (sha256 of every published file, signed by the publisher key), `keys/publisher_pubkey.txt`, `keys/receipt_pubkey.txt` | `public_backtest.py verify` checks the hashes and every submission signature. |
+| Live or unmatured forecasts | not public, by rule | Nothing younger than the delay is published anywhere. |
+
+Bulk download needs no account. Any S3 client works anonymously; with the AWS CLI (`<bucket>` and `<region>` are in the bucket URL, which has the form `https://<bucket>.s3.<region>.amazonaws.com/v1/`):
+```
+aws s3 sync --no-sign-request --region <region> s3://<bucket>/v1/prices   ./prices
+aws s3 sync --no-sign-request --region <region> s3://<bucket>/v1/bx_pot_credit ./bx_pot_credit
+aws s3 sync --no-sign-request --region <region> s3://<bucket>/v1/submissions/competition=1h/date=2026-12-02 ./sub_1h_1202   # one day: very large
+```
+Without a client, `{{BUCKET_LIST_URL}}` is a plain S3 listing (`&continuation-token=` pages through it) and every key is a normal HTTPS GET.
+Size, measured 2026-12-03 from a listing: everything except `submissions/` is about 0.5 GB since 2026-11-23 (prices 24 MB, bx_pot_credit 2 MB, metagraph 4 MB, scores 203 MB,
+shapley 261 MB). `submissions/` is the bulk: tens of GB per day (about 65 GB per day recently; one asset-hour of 1h BTC is about 60 MB), so fetch it by day, hour and asset.
+
+What you can reproduce offline from the dump alone: file integrity (manifest sha256), every miner's signature on every body, the stride-row counts of each round, and the house sigma (recomputed from the public prices it agrees with the published sigma to within 1%, median 0.2%, on the 80 rounds tested on 2026-12-03; scoring uses the published value), the mean log score of every published key on any rounds you fetch (`public_backtest.py`), and the per-block BX credit exactly (`tools/public_replay.py`: it bins public submissions with the published sigma, rebuilds a local `bx.sqlite`, and rescores a 12 h block with the published seed and rules).
+To recompute a published block's credit and compare it with `bx_pot_credit/blocks.parquet`:
+```
+python tools/public_replay.py run --bucket {{BUCKET_URL}} --work replay --pot 1h --block-start 2026-12-02T00:00:00Z
+python tools/public_replay.py run --bucket {{BUCKET_URL}} --work replay24 --pot 24h_crypto --block-start 2026-12-02T00:00:00Z
+```
+Result, run on 2026-12-03 from the public bucket only: the 1h block of 2026-12-02T00:00Z reproduced all 91 published credits with a largest absolute difference of 3.6e-15 (sum of credit -0.92105204, the published value), and the 24h crypto block of the same start reproduced all 85 with a largest difference of 9.5e-15 (sum 1.21831467). Only blocks whose whole input window lies inside the dump were tested: the dump's per-round sigma table starts on 2026-11-23 (1h) and 2026-11-24 (24h), so blocks from about 2026-12-01 on are in range; earlier blocks were not tried and may not reproduce, because inputs from before the dump began are not public. The replay leaves out the forecasts of hotkeys that appear in no public credit table, as the scorer's ledger had no column for them (without this rule 21 such hotkeys change the house fit and the 1h credits differ by up to 0.11).
+Cost, measured: the default `--lookback-days 10` is the live window (3-day fit + 7-day house-publication lookback + the 12 h block). The 1h block needed 143 GB of download (5 assets) and took 71 minutes to fetch and 8 minutes to score on 8 cores with `BX_MIX_WORKERS=8`; the 24h crypto block needed 193 GB, 97 minutes and 2 minutes. Submission bodies are streamed and discarded after binning, so peak disk is one parquet (about 200 MB) plus a sqlite of 70 to 100 MB; download time dominates and the fetch is resumable (rerun the same command). `--lookback-days 3` is a smaller window (about a third of the download); it scores with an incomplete house and will not match published credit, so use it to test a model, not to audit a block. The scoring step is deterministic and does not depend on the worker count.
+Cross-check of the weights against the chain: the weight row of the validator on chain (`btcli --json query weights --netuid 50`, row of UID 1) should match `final_weight` of the latest epoch, and the normalised `incentives` of `btcli --json subnets metagraph 50` match it as well (the chain applies consensus and 16-bit quantisation; at the 2026-12-03T20:25Z epoch the largest difference was 0.0005 and the same 95 UIDs carried weight). `applied_weights/applied_weights.parquet` holds the chain row over time: for the 148 BX epochs from 2026-11-26 to 2026-12-03 that could be compared, 138 matched the chain row that followed to within 0.002; the other 10 (up to 0.35, on 2026-11-26 to 2026-12-01) were computed but not applied as computed. The archive is `latest/bx_leaderboard.json` for the current BX pay vector and `latest/leaderboard.json` is the reference CRPS board.
+
+### 5.4 Remaining gaps (2026-12-03)
+- Exact credit replay needs a large download (143 GB for a 1h block, 193 GB for a 24h block, section 5.3). Two blocks are verified; earlier blocks, and the commodities and equities pot, were not replayed.
+- `applied_weights/` has one row per observed change of the validator's chain row from 2026-11-23 on; the history before the job started was read from an archive node by sampling every 60 blocks and bisecting each change, so a vector that lived for less than 60 blocks (12 minutes) and was gone before the next sample is missing. Rows are the vector as stored on chain, not the moment the setter signed the call.
+- The per-round log-score tables are one-off snapshots (section 5.3), not a continuing feed.
+- Coverage of the dump itself starts on 2026-11-23 (`bx_pot_credit/epochs.parquet` on 2026-11-26; BX pay ledger start in the status line above). Nothing earlier exists.
+- There is no catalog file beyond the S3 listing; the table above is the catalog.
+
+## 6. Parameters (machine-readable; params_sha256 is the hash of this JSON)
+```json
+{{PARAMS_JSON}}
+```
+
+## 7. Code
+{{CODE_BLOCK}}
+
+## 8. Changelog
+{{CHANGELOG}}

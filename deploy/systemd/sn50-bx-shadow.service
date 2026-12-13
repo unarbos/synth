@@ -1,0 +1,24 @@
+[Unit]
+Description=SN50 BX launch rule SHADOW scorer (dry-run; never sets weights, no chain writes; read-only on live data)
+After=network-online.target
+
+[Service]
+User=sn50
+Group=sn50
+# Own code copy and own data dir: does not use /srv/sn50/app, never writes outside /srv/sn50/bx
+WorkingDirectory=/srv/sn50/bx/app
+Environment=PYTHONPATH=/srv/sn50/bx/app
+Environment=PYTHONUNBUFFERED=1
+Environment=BX_DIR=/srv/sn50/bx/data
+Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+ExecStart=/srv/sn50/venv/bin/python -m sn50.bx_shadow
+Restart=always
+RestartSec=60
+Nice=15
+CPUQuota=100%
+MemoryMax=4G
+ReadWritePaths=/srv/sn50/bx
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

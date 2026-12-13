@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the public BX per-pot credit tables when the BX scorer writes a new epoch
+
+[Path]
+PathModified=/srv/sn50/bx/data/latest.json
+Unit=sn50-bx-pot-credit.service
+
+[Install]
+WantedBy=multi-user.target
