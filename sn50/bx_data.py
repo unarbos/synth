@@ -14,6 +14,8 @@ Red-team fixes (2026-11-26):
   miner's publications at lags 1..7 days (same asset and time of day).
 """
 import bisect
+import datetime as _dt
+import os
 
 import numpy as np
 
@@ -30,6 +32,23 @@ SETTLE_HALF_MIN = 2                         # median of 1-min closes in [t - 2, 
 SETTLE_FALLBACK_MIN = 60                    # else the last close in the 60 minutes before t
 POOL_LAGS_D = tuple(range(1, 8))            # pooled column: publications 1..7 days old
 POOL_MAX_LAG_S = 7 * 86400                  # freshest-publication lookup goes back at most 7 days
+# 2.14 (miner reports by charliers and Nikola, #50 synth 2026-12-10; SYN-72 shadow, 23 final blocks): the house base H0 was
+# fitted on the mixture fit rows [b0 - 3 d, b0), the same rows that then fit the mixture weights, so H0 was scored in-sample
+# there and its weight was inflated (24h_crypto). For 24h_crypto blocks whose start b0 >= H0_WIN_FROM, H0 is fitted on the
+# light rows (outcome bin, horizon and house regressors only; no miner or published column) of the stride rounds with
+# T in [b0 - 10 d, b0 - 3 d) and outcomes known at b0, strictly before the 3-day fit window. The mixture weights are still
+# fitted on [b0 - 3 d, b0). 1h, 24h_eq and every block before the cut keep H0 on the fit rows (unchanged).
+# If that window has no row at all, H0 falls back to the fit rows (the pre-2.14 rule).
+H0_BASE_WIN_S = {"24h_crypto": (10 * 86400, 3 * 86400)}   # pot -> (lo, hi): H0 rows T in [b0 - lo, b0 - hi)
+H0_WIN_FROM = int(_dt.datetime.fromisoformat((os.environ.get("BX_H0_WIN_FROM") or "2026-12-18T00:00:00Z")
+                                             .replace("Z", "+00:00")).timestamp())   # 2.14 cut; BX_H0_WIN_FROM overrides (tests, replays)
+
+
+def h0_base_win(pot, b0):
+    """2.14: (lo_s, hi_s) when the house base H0 of block (pot, b0) is fitted on rounds T in [b0 - lo_s, b0 - hi_s), else None
+    (H0 on the block's fit rows). Only 24h_crypto, only blocks with start b0 >= H0_WIN_FROM."""
+    w = H0_BASE_WIN_S.get(pot)
+    return w if (w is not None and int(b0) >= H0_WIN_FROM) else None
 
 
 def on_stride(comp, T):
@@ -199,11 +218,13 @@ class DensityPanel:
 
     def block(self, b0, rng, nco=None, fit_s=None, block_s=None, min_fit_rows=600, stride=None, spec=None,
               base_fit_s=None, min_fit_eval=None, min_fit_share=0.0, pub_min_fit_share=0.0, recent_fit_share=0.0,
-              absent_fit=None):
+              absent_fit=None, base_win=None):
         """Credit for rounds in [b0, b0+block_s), blend fitted on rounds in [b0-fit_s, b0) with outcomes known by b0.
         Needs >= min_fit_rows fit rows (~25 per house parameter; fewer over-fit the house density). Returns ({key: nats}, info).
         Shadow options: spec (bx_density.HouseSpec), base_fit_s (house base fitted on rounds in [b0 - base_fit_s, b0)),
-        min_fit_eval (full-fit-window rule: skip unless fit rows >= min_fit_eval x the block's full eval rows)."""
+        min_fit_eval (full-fit-window rule: skip unless fit rows >= min_fit_eval x the block's full eval rows).
+        base_win (2.14, live for 24h_crypto from H0_WIN_FROM, see h0_base_win): (lo, hi) seconds; the house base is fitted on the
+        light rows of the stride rounds in [b0 - lo, b0 - hi) with outcomes known by b0 (falls back to the fit rows if none)."""
         nco = max(nco or D.NCO, D.NCO_MIN); fit_s = fit_s or bx.FIT_S; block_s = block_s or bx.BLOCK_S
         stride = stride or STRIDE_S[self.comp]; win = STRIDE_WIN_S[self.comp] if stride == STRIDE_S[self.comp] else 300
         allr = sorted(k for k in self.meta if k[1] % stride < win)      # one round per asset per stride
@@ -221,7 +242,10 @@ class DensityPanel:
         if not self.keys:   # no players in this pot window: nothing to credit (the game needs at least one feature)
             return {}, dict(skipped=False, players=0, **info0)
         Fb = None
-        if base_fit_s and base_fit_s > fit_s:
+        if base_win is not None:   # 2.14: H0 on rounds strictly before the fit window (out of sample for the weight fit)
+            lo, hi = base_win
+            Fb = self.rowset([k for k in allr if b0 - lo <= k[1] < b0 - hi], b0, light=True)
+        elif base_fit_s and base_fit_s > fit_s:
             base = [k for k in allr if b0 - base_fit_s <= k[1] < b0]
             Fb = self.rowset(base, b0, light=True)
         rec = (F.t >= b0 - D.RECENT_FIT_S) if recent_fit_share > 0 else None   # fit rows of the last 24 h
@@ -229,4 +253,6 @@ class DensityPanel:
                                  pub_min_fit_share=pub_min_fit_share, recent_fit_share=recent_fit_share, fit_recent=rec,
                                  absent_fit=absent_fit)
         info.update(skipped=False, rows_base_fit=None if Fb is None else len(Fb))
+        if base_win is not None:
+            info["h0_base_win"] = [int(base_win[0]), int(base_win[1])]
         return {k: float(S[i]) for i, k in enumerate(self.keys) if S[i] != 0.0}, info

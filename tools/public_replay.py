@@ -448,6 +448,10 @@ def cmd_score(a):
     # 2.7: absent-row rule the block was scored with ("median" from 2.7; null/"house" before)
     if meta.get("value_fn") == "mixture":
         kw["absent_fit"] = meta.get("absent_fit") or "house"
+    # 2.14: 24h_crypto blocks from bx_data.H0_WIN_FROM fit the house base on [b0 - 10 d, b0 - 3 d) (needs --lookback-days >= 10)
+    bw = bx_data.h0_base_win(a.pot, b0)
+    if bw is not None:
+        kw["base_win"] = bw
     print(f"{utc()} score pot={a.pot} block={utc(b0)} seed={seed} kind={meta.get('seed_kind')} "
           f"value_fn={meta.get('value_fn')} nco={meta.get('nco')} rules={kw} "
           f"published players={meta.get('players')} rows_fit={meta.get('rows_fit')} "

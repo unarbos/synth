@@ -633,6 +633,7 @@ def score_blocks(con, led, now, table="pblocks", spec=None, seeds=None):
             if not f0 and not (mt0 and sd0 == kind and rules0 == (mfs, pmfs, ssg, nco, rfs, D.LAM_PUB, D.value_rule(), D.THIN_EVAL_SHARE)):   # a non-final block is rescored when a rule turns on
                 if pan is None:
                     lb = bx.FIT_S + bx_data.POOL_MAX_LAG_S if spec is None else max(BASE_FIT_S, bx.FIT_S + bx_data.POOL_MAX_LAG_S)
+                    lb = max(lb, max(w[0] for w in bx_data.H0_BASE_WIN_S.values()))   # 2.14: covers the H0 window (10 d = lb: no change)
                     pan = panel(con, led, pot, max(first, b - lb) - bx.BLOCK_S, now, mixture=spec is not None, spec_sig=ssg)
                 t = time.time()
                 kw = {} if spec is None else dict(spec=spec, base_fit_s=BASE_FIT_S, min_fit_eval=FIT_EVAL_MIN)
@@ -642,6 +643,9 @@ def score_blocks(con, led, now, table="pblocks", spec=None, seeds=None):
                     kw["pub_min_fit_share"] = pmfs
                 if rfs:
                     kw["recent_fit_share"] = rfs
+                bw = bx_data.h0_base_win(pot, b) if spec is None else None   # 2.14: 24h_crypto blocks from H0_WIN_FROM
+                if bw is not None:
+                    kw["base_win"] = bw
                 c, info = pan.block(b, np.random.default_rng(seed), **kw)
                 info["seconds"] = round(time.time() - t, 2); info["seed_kind"] = kind; info["min_fit_share"] = mfs
                 info["pub_min_fit_share"] = pmfs; info["spec_sigma"] = ssg; info["recent_fit_share"] = rfs

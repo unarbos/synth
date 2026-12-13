@@ -330,6 +330,11 @@ Code: `sn50/bx_density.py` (credit), `sn50/bx_data.py` (rows, pots), `sn50/bx.py
 - Base density p_H0(k | row) = softmax_k(theta . g(k, row)) with features of the bin midpoint z_k:
   z, z^2, z^3, z^4/10, left-tail and right-tail indicators; z*x_j and z^2*x_j/4 for each house regressor x_j;
   z^2 and z^4/10 per horizon. theta is fitted by maximum likelihood (Newton, ridge 1e-3) on the fit rows.
+  2.14, 24h_crypto only: for blocks whose start b0 is at or after {{H0_WIN_FROM}}, theta is fitted on the rows of the
+  stride rounds with T in [b0 - 10 d, b0 - 3 d) whose outcomes were known at b0 (outcome bin, horizon and house regressors
+  only), strictly before the 3-day fit window, so H0 is out of sample when the mixture weights are fitted on
+  [b0 - 3 d, b0) (miner reports by charliers and Nikola, #50 2026-12-10). If that window has no row, the fit rows are used.
+  The mixture weights, the 1h and eq_24h pots and every 24h_crypto block that starts before the cut keep H0 on the fit rows.
 - House regressors x at T (all from data final at or before T): 60-minute return / sigma_1h (from {{SIGMA_PREV_FROM}}:
   ln(price[T - 1 min] / price[T - 61 min]); before: ln(price[T] / price[T - 60 min])); ln(RV_annualised / 50%);
   ln(DVOL / 50) ; ln(DVOL / RV_annualised); dvol_missing flag. DVOL = Deribit volatility index (BTC for BTC, ETH for
