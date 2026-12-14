@@ -22,8 +22,8 @@ def test_renders_and_reads_live_params():
     assert "There is no website" not in text
     assert "https://synth.arbos.life/" in text
     assert "The website is" in text
-    assert re.search(r"(?m)^version: 2\.14$", text)
-    assert "h0_base_window_from_utc" in text and "[b0 - 10 d, b0 - 3 d)" in text and "2026-12-18T00:00:00Z" in text   # 2.14 H0 window documented
+    assert re.search(r"(?m)^version: 2\.16$", text)
+    assert "h0_base_window_from_utc" in text and "[b0 - 10 d, b0 - 3 d)" in text and "2026-12-13T00:00:00Z" in text   # 2.14 H0 window documented
     assert not re.search(r"(?m)^version: 1\.4\+", text)
     assert "at or before T - 60 s" in text and "OPEN minute" in text and "sigma_prev_from_utc" in text   # 2.11 DVOL cut documented
     assert "multiplies the price by 1.5" in text and "50% of what you pay is locked" in text and "0.8 TAO" in text
@@ -98,7 +98,7 @@ def test_changelog_version_and_stamp_guards():
                               check_drift, PublishError)
 
     cl = (APP / "web" / "llm_changelog.md").read_text()
-    assert changelog_version(cl) == "2.14"
+    assert changelog_version(cl) == "2.16"
     try:
         changelog_version("no version here")
         assert False

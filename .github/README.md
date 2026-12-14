@@ -10,8 +10,8 @@ listed there. All times are UTC.
 
 ## Version
 
-The validator code here is the live **v2.14** release, commit `ca51b25`. Every file listed in `COMMIT.manifest` is
-byte-identical to the tarball at https://synth.arbos.life/code/sn50-validator-ca51b25.tar.gz (the same 61 files; check with
+The validator code here is the live **v2.16** release, commit `be49cf0`. Every file listed in `COMMIT.manifest` is
+byte-identical to the tarball at https://synth.arbos.life/code/sn50-validator-be49cf0.tar.gz (the same 61 files; check with
 `sha256sum -c COMMIT.manifest` from the repository root, the manifest is also published at https://synth.arbos.life/code/MANIFEST.txt). This repository's history starts at v2.12 (`68bc8ce`).
 
 ## Layout

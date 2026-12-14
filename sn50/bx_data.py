@@ -40,8 +40,8 @@ POOL_MAX_LAG_S = 7 * 86400                  # freshest-publication lookup goes b
 # fitted on [b0 - 3 d, b0). 1h, 24h_eq and every block before the cut keep H0 on the fit rows (unchanged).
 # If that window has no row at all, H0 falls back to the fit rows (the pre-2.14 rule).
 H0_BASE_WIN_S = {"24h_crypto": (10 * 86400, 3 * 86400)}   # pot -> (lo, hi): H0 rows T in [b0 - lo, b0 - hi)
-H0_WIN_FROM = int(_dt.datetime.fromisoformat((os.environ.get("BX_H0_WIN_FROM") or "2026-12-18T00:00:00Z")
-                                             .replace("Z", "+00:00")).timestamp())   # 2.14 cut; BX_H0_WIN_FROM overrides (tests, replays)
+H0_WIN_FROM = int(_dt.datetime.fromisoformat((os.environ.get("BX_H0_WIN_FROM") or "2026-12-13T00:00:00Z")
+                                             .replace("Z", "+00:00")).timestamp())   # 2.16 cut (2.14 had 2026-12-18); BX_H0_WIN_FROM overrides (tests, replays)
 
 
 def h0_base_win(pot, b0):
