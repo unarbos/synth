@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Export per-version forward paper performance JSON for synth.arbos.life/strategy/.
+"""Export per-version forward + backtest performance JSON for synth.arbos.life.
 
-Reads only SQLite databases in read-only URI mode; never writes to any DB;
-no keys, no network. Outputs compact static JSON (~20-50 kB) atomically.
+Reads only SQLite databases in read-only URI mode and optional backtests JSON;
+never writes to any DB; no keys, no network. Outputs compact static JSON atomically.
 
 Usage:
   python3 site/generators/strategy_versions_json.py \
     [--db /var/lib/sn50-strategy/strategy.sqlite] \
     [--legacy-paper-db /var/lib/sn50-paper/paper.sqlite] \
+    [--backtests /srv/sn50/strategy-runner/backtests.json] \
     [--out /var/www/sn50/paper/versions.json]
 """
 from __future__ import annotations
@@ -19,7 +20,6 @@ import os
 import sqlite3
 import tempfile
 import time
-from pathlib import Path
 from typing import Any
 
 GITHUB_REPO_URL = "https://github.com/unarbos/synth"
@@ -170,14 +170,83 @@ def _load_legacy_v0(legacy_db_path: str) -> dict[str, Any] | None:
         conn.close()
 
 
-def build_payload(db_path: str, legacy_paper_db: str | None = None) -> dict[str, Any]:
-    versions = _load_from_strategy_db(db_path)
+def _load_backtests(backtests_path: str | None) -> list[dict[str, Any]]:
+    if not backtests_path or not os.path.exists(backtests_path):
+        return []
+    with open(backtests_path) as f:
+        data = json.load(f)
+    out: list[dict[str, Any]] = []
+    for entry in data.get("versions", []):
+        if not isinstance(entry, dict) or not entry.get("version"):
+            continue
+        ver = dict(entry)
+        name = str(ver.get("name", ver["version"]))
+        if "(Backtest" not in name:
+            ver["name"] = f"{name} (Backtest)"
+        ver["source"] = "backtest"
+        out.append(ver)
+    return out
+
+
+def _stitch_backtest_and_live(bt: dict[str, Any], live: dict[str, Any]) -> dict[str, Any]:
+    """Stitch historical backtest series into live forward runner marks."""
+    bt_s = bt["series"]
+    lv_s = live["series"]
+    bt_t: list[int] = list(bt_s["t"])
+    bt_r: list[float] = list(bt_s["r"])
+    last_bt_t = bt_t[-1] if bt_t else 0
+    base_mult = 1.0 + (bt_r[-1] if bt_r else 0.0)
+
+    merged_t = list(bt_t)
+    merged_r = list(bt_r)
+    for t, r in zip(lv_s["t"], lv_s["r"]):
+        if t > last_bt_t:
+            merged_t.append(t)
+            merged_r.append(round(base_mult * (1.0 + r) - 1.0, 5))
+
+    base_name = str(live.get("name") or bt.get("name") or bt["version"]).replace(" (Backtest)", "")
+    return {
+        **bt,
+        "name": f"{base_name} (Backtest -> Live)",
+        "source": "backtest_to_live",
+        "live_since_utc": live.get("live_since_utc", bt.get("live_since_utc")),
+        "series": {
+            "t": merged_t,
+            "r": merged_r,
+            "last_t": max(int(bt_s.get("last_t", 0)), int(lv_s.get("last_t", 0))),
+            "last_r": merged_r[-1] if merged_r else 0.0,
+        },
+        "live_metrics": live["metrics"],
+    }
+
+
+def build_payload(
+    db_path: str,
+    legacy_paper_db: str | None = None,
+    backtests_path: str | None = None,
+) -> dict[str, Any]:
+    runner_versions = _load_from_strategy_db(db_path)
+    runner_by_ver = {v["version"]: v for v in runner_versions}
+    versions: list[dict[str, Any]] = list(runner_versions)
+
     legacy_v0 = _load_legacy_v0(legacy_paper_db) if legacy_paper_db else None
     if legacy_v0 is not None:
-        v0_runner = next((v for v in versions if v["version"] == "v0_baseline"), None)
+        v0_runner = runner_by_ver.get("v0_baseline")
         if v0_runner is None or legacy_v0["metrics"]["n_hours"] > v0_runner["metrics"]["n_hours"]:
             versions = [v for v in versions if v["version"] != "v0_baseline"]
             versions.insert(0, legacy_v0)
+
+    for bt in _load_backtests(backtests_path):
+        ver = bt["version"]
+        if ver == "v0_baseline":
+            # Keep v0_baseline strictly as live paper book curve
+            continue
+        live = runner_by_ver.get(ver)
+        if live is not None:
+            stitched = _stitch_backtest_and_live(bt, live)
+            versions = [stitched if v["version"] == ver else v for v in versions]
+        else:
+            versions.append(bt)
 
     last_ts = max((v["series"]["last_t"] for v in versions), default=0)
     return {
@@ -194,10 +263,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Export per-version strategy performance JSON")
     ap.add_argument("--db", default="/var/lib/sn50-strategy/strategy.sqlite")
     ap.add_argument("--legacy-paper-db", default="/var/lib/sn50-paper/paper.sqlite")
+    ap.add_argument("--backtests", default="/srv/sn50/strategy-runner/backtests.json")
     ap.add_argument("--out", default="/var/www/sn50/paper/versions.json")
     args = ap.parse_args()
 
-    payload = build_payload(args.db, args.legacy_paper_db)
+    payload = build_payload(args.db, args.legacy_paper_db, args.backtests)
     out_dir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(out_dir, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=out_dir, prefix=".versions.")
