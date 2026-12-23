@@ -17,6 +17,7 @@ Layout
 - `sn50/scorer.py`, `sn50/scoring_adapter.py`: the reference Synth CRPS scoring (dry run, published for comparison).
 - `sn50/weights_dryrun.py`: weights path (dry run: no code path in this tree loads a wallet or sets weights).
 - `sn50/llm_doc.py`: builds llm.txt and this tarball from the code and live chain parameters.
+- `strategy/`: canonical 1-minute Hyperliquid paper-trading strategy package (13 SN50 assets, `State -> StrategyDecision` I/O, immutable versioned strategies starting at `v0_baseline`, and per-version forward tracking on `synth.arbos.life/strategy/`). See [`strategy/README.md`](strategy/README.md).
 - `tests/`: unit and property tests. `tools/push_client.py`: reference miner client. `deploy/systemd/`: service units.
 
 Tests: `pip install numpy scipy pytest bittensor-wallet orjson` then

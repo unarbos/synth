@@ -1,0 +1,10 @@
+[Unit]
+Description=SN50 public site: refresh /paper/versions.json every 5 minutes
+
+[Timer]
+OnBootSec=1m
+OnUnitActiveSec=5m
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=SN50 public site: export per-version strategy paper performance JSON
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=sn50
+Group=sn50
+WorkingDirectory=/srv/sn50/app
+ExecStart=/srv/sn50/venv/bin/python /srv/sn50/app/site/generators/strategy_versions_json.py --db /var/lib/sn50-strategy/strategy.sqlite --legacy-paper-db /var/lib/sn50-paper/paper.sqlite --out /var/www/sn50/paper/versions.json
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6

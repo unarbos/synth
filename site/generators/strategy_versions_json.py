@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Export per-version forward paper performance JSON for synth.arbos.life/strategy/.
+
+Reads only SQLite databases in read-only URI mode; never writes to any DB;
+no keys, no network. Outputs compact static JSON (~20-50 kB) atomically.
+
+Usage:
+  python3 site/generators/strategy_versions_json.py \
+    [--db /var/lib/sn50-strategy/strategy.sqlite] \
+    [--legacy-paper-db /var/lib/sn50-paper/paper.sqlite] \
+    [--out /var/www/sn50/paper/versions.json]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sqlite3
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+GITHUB_REPO_URL = "https://github.com/unarbos/synth"
+V0_META = {
+    "version": "v0_baseline",
+    "name": "v0 Baseline (Hourly Ensemble Taker)",
+    "description": (
+        "Live SN50 baseline: hourly 1h-ensemble z-score rebalance on BTC/ETH/SOL/XRP/HYPE "
+        "with hysteresis (z_min=0.01, z_exit=0.005, z_full=0.02), 25% asset cap, 100% gross cap."
+    ),
+    "source_path": "strategy/strategies/v0_baseline.py",
+    "github_url": f"{GITHUB_REPO_URL}/blob/main/strategy/strategies/v0_baseline.py",
+}
+
+
+def _compute_hourly_and_metrics(
+    rows: list[tuple[int, float, float, float, float, float, int]],
+    start_equity: float,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """rows: [(ts, equity, gross_pnl, fees, funding, turnover, n_trades), ...] sorted by ts."""
+    hourly: dict[int, float] = {}
+    peak = start_equity
+    max_dd = 0.0
+    for ts, eq, *_ in rows:
+        if eq > peak:
+            peak = eq
+        if peak > 0:
+            dd = (peak - eq) / peak
+            if dd > max_dd:
+                max_dd = dd
+        hourly[(int(ts) // 3600) * 3600] = float(eq)
+
+    ts_sorted = sorted(hourly)
+    rets: list[float] = []
+    for t0, t1 in zip(ts_sorted[:-1], ts_sorted[1:]):
+        e0, e1 = hourly[t0], hourly[t1]
+        if e0 > 0:
+            rets.append(e1 / e0 - 1.0)
+
+    sharpe: float | None = None
+    if len(rets) >= 2:
+        mean_r = sum(rets) / len(rets)
+        var_r = sum((r - mean_r) ** 2 for r in rets) / (len(rets) - 1)
+        std_r = math.sqrt(var_r)
+        if std_r > 1e-12:
+            sharpe = round((mean_r / std_r) * math.sqrt(8760.0), 3)
+
+    last_ts, last_eq, last_gross, last_fees, last_funding, last_turnover, last_trades = rows[-1]
+    net_pnl = last_eq - start_equity
+    series = {
+        "t": ts_sorted,
+        "r": [round(hourly[t] / start_equity - 1.0, 5) for t in ts_sorted],
+        "last_t": int(last_ts),
+        "last_r": round(last_eq / start_equity - 1.0, 5),
+    }
+    metrics = {
+        "equity": round(last_eq, 2),
+        "net_pnl": round(net_pnl, 2),
+        "return_pct": round(net_pnl / start_equity, 5) if start_equity > 0 else 0.0,
+        "sharpe": sharpe,
+        "max_dd": round(max_dd, 5),
+        "gross_pnl": round(last_gross, 2),
+        "fees": round(last_fees, 2),
+        "funding": round(last_funding, 2),
+        "turnover": round(last_turnover, 2),
+        "n_trades": int(last_trades),
+        "n_hours": len(ts_sorted),
+    }
+    return series, metrics
+
+
+def _load_from_strategy_db(db_path: str) -> list[dict[str, Any]]:
+    if not db_path or not os.path.exists(db_path):
+        return []
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=20)
+    try:
+        metas = conn.execute(
+            """SELECT version, name, description, source_path, github_url, live_since_utc,
+                      started_ts, start_equity
+               FROM strategy_meta ORDER BY started_ts ASC, version ASC"""
+        ).fetchall()
+        versions: list[dict[str, Any]] = []
+        for version, name, desc, src_path, gh_url, live_since, started_ts, start_eq in metas:
+            rows = conn.execute(
+                """SELECT ts, equity, gross_pnl, fees, funding, turnover, n_trades
+                   FROM marks WHERE version=? ORDER BY ts ASC""",
+                (version,),
+            ).fetchall()
+            if not rows:
+                continue
+            series, metrics = _compute_hourly_and_metrics(rows, float(start_eq))
+            versions.append({
+                "version": version,
+                "name": name,
+                "description": desc,
+                "source_path": src_path,
+                "github_url": gh_url,
+                "live_since_utc": live_since,
+                "start_equity_usd": float(start_eq),
+                "source": "strategy_runner",
+                "metrics": metrics,
+                "series": series,
+            })
+        return versions
+    finally:
+        conn.close()
+
+
+def _load_legacy_v0(legacy_db_path: str) -> dict[str, Any] | None:
+    if not legacy_db_path or not os.path.exists(legacy_db_path):
+        return None
+    conn = sqlite3.connect(f"file:{legacy_db_path}?mode=ro", uri=True, timeout=20)
+    try:
+        start_eq = 1_000_000.0
+        rows_raw = conn.execute(
+            """SELECT ts, equity, fees, funding, turnover
+               FROM marks WHERE book='ensemble' ORDER BY ts ASC"""
+        ).fetchall()
+        if not rows_raw:
+            return None
+        n_trades_row = conn.execute(
+            "SELECT n_trades FROM book_state WHERE book='ensemble'"
+        ).fetchone()
+        n_trades = int(n_trades_row[0]) if n_trades_row else 0
+        rows = [
+            (
+                int(ts),
+                float(eq),
+                (float(eq) - start_eq) + float(fees) - float(funding),
+                float(fees),
+                float(funding),
+                float(turnover),
+                n_trades,
+            )
+            for ts, eq, fees, funding, turnover in rows_raw
+        ]
+        series, metrics = _compute_hourly_and_metrics(rows, start_eq)
+        first_ts = int(rows[0][0])
+        return {
+            **V0_META,
+            "live_since_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(first_ts)),
+            "start_equity_usd": start_eq,
+            "source": "legacy_paper_book",
+            "metrics": metrics,
+            "series": series,
+        }
+    finally:
+        conn.close()
+
+
+def build_payload(db_path: str, legacy_paper_db: str | None = None) -> dict[str, Any]:
+    versions = _load_from_strategy_db(db_path)
+    seen = {v["version"] for v in versions}
+
+    if "v0_baseline" not in seen and legacy_paper_db:
+        legacy_v0 = _load_legacy_v0(legacy_paper_db)
+        if legacy_v0 is not None:
+            versions.insert(0, legacy_v0)
+
+    last_ts = max((v["series"]["last_t"] for v in versions), default=0)
+    return {
+        "schema": "synth-strategy-versions-1",
+        "mode": "paper: simulated fills on public Hyperliquid data, no real orders",
+        "repo_url": GITHUB_REPO_URL,
+        "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "data_as_of_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last_ts)) if last_ts else None,
+        "versions": versions,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Export per-version strategy performance JSON")
+    ap.add_argument("--db", default="/var/lib/sn50-strategy/strategy.sqlite")
+    ap.add_argument("--legacy-paper-db", default="/var/lib/sn50-paper/paper.sqlite")
+    ap.add_argument("--out", default="/var/www/sn50/paper/versions.json")
+    args = ap.parse_args()
+
+    payload = build_payload(args.db, args.legacy_paper_db)
+    out_dir = os.path.dirname(os.path.abspath(args.out))
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=out_dir, prefix=".versions.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(payload, f, separators=(",", ":"))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, args.out)
+
+
+if __name__ == "__main__":
+    main()

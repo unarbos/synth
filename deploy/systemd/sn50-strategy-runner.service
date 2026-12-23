@@ -1,0 +1,25 @@
+[Unit]
+Description=SN50 canonical 1m strategy paper runner (public Hyperliquid data only; no keys, no real orders)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sn50
+Group=sn50
+UMask=0027
+WorkingDirectory=/srv/sn50/app
+Environment=PYTHONUNBUFFERED=1
+Environment=SN50_STRATEGY_DB=/var/lib/sn50-strategy/strategy.sqlite
+ExecStart=/srv/sn50/venv/bin/python -m strategy.runner --db /var/lib/sn50-strategy/strategy.sqlite
+Restart=always
+RestartSec=10
+Nice=10
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sn50-strategy
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

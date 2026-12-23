@@ -1,0 +1,230 @@
+"""Canonical types and asset universe for SN50 Hyperliquid strategies.
+
+All timestamps are UTC unix seconds. All returns are simple fractional returns
+(e.g. 0.01 = +1%) unless explicitly noted.
+
+Strategies receive ONLY aggregated ensemble distributions (never per-miner UIDs,
+hotkeys, or raw forecast paths) alongside public Hyperliquid market state and
+portfolio state.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal, Protocol, runtime_checkable
+
+# All 13 SN50 assets, mapped to their live Hyperliquid perpetual symbols.
+# Crypto perps trade on the main Hyperliquid dex (""); equity/index/commodity
+# perps trade on Hyperliquid's HIP-3 "xyz" dex.
+ASSET_UNIVERSE: tuple[str, ...] = (
+    "BTC",
+    "ETH",
+    "SOL",
+    "XRP",
+    "HYPE",
+    "NVDAX",
+    "AAPLX",
+    "TSLAX",
+    "GOOGLX",
+    "SPCX",
+    "SP500",
+    "XAU",
+    "WTIOIL",
+)
+
+ASSETS_1H: tuple[str, ...] = ("BTC", "ETH", "SOL", "XRP", "HYPE")
+ASSETS_24H: tuple[str, ...] = ASSET_UNIVERSE
+
+# SN50 asset -> (hyperliquid_dex, hyperliquid_coin)
+HL_SYMBOLS: dict[str, tuple[str, str]] = {
+    "BTC": ("", "BTC"),
+    "ETH": ("", "ETH"),
+    "SOL": ("", "SOL"),
+    "XRP": ("", "XRP"),
+    "HYPE": ("", "HYPE"),
+    "NVDAX": ("xyz", "xyz:NVDA"),
+    "AAPLX": ("xyz", "xyz:AAPL"),
+    "TSLAX": ("xyz", "xyz:TSLA"),
+    "GOOGLX": ("xyz", "xyz:GOOGL"),
+    "SPCX": ("xyz", "xyz:SPCX"),
+    "SP500": ("xyz", "xyz:SP500"),
+    "XAU": ("xyz", "xyz:GOLD"),
+    "WTIOIL": ("xyz", "xyz:CL"),
+}
+
+QUANTILE_KEYS: tuple[str, ...] = ("p05", "p10", "p25", "p50", "p75", "p90", "p95")
+QUANTILE_PROBS: tuple[float, ...] = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95)
+
+
+@dataclass(frozen=True)
+class EnsembleDistribution:
+    """Aggregated SN50 miner ensemble forecast distribution for one horizon.
+
+    Contains only mixture summary statistics (quantiles, moments, tail mass).
+    Never contains raw per-miner forecasts, UIDs, or hotkeys.
+    """
+
+    horizon: Literal["1h", "24h"]
+    round_ts: int
+    n_miners: int
+    weight_mode: str  # "credit" | "equal"
+    mean_ret: float   # E[simple return]
+    vol: float        # mixture std of simple return
+    p_up: float       # P(return > 0)
+    skew: float       # standardized skewness of simple return
+    quantiles: dict[str, float]  # keys in QUANTILE_KEYS
+    left_tail_prob: float        # P(return < -2 * vol)
+    right_tail_prob: float       # P(return > +2 * vol)
+    dispersion: float = 0.0      # std of miner mean returns
+    house_vol: float | None = None
+    house_p_up: float | None = None
+
+
+@dataclass(frozen=True)
+class AssetSignal:
+    """Current and previous ensemble snapshots for one SN50 asset."""
+
+    asset: str
+    h1: EnsembleDistribution | None = None
+    h24: EnsembleDistribution | None = None
+    prev_h1: EnsembleDistribution | None = None
+    prev_h24: EnsembleDistribution | None = None
+
+
+@dataclass(frozen=True)
+class Candle:
+    """One 1-minute OHLCV bar from Hyperliquid."""
+
+    ts: int  # bar start UTC unix seconds
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float = 0.0
+
+
+@dataclass(frozen=True)
+class MarketState:
+    """Public Hyperliquid market snapshot for one asset."""
+
+    asset: str
+    hl_symbol: str
+    tradable: bool
+    bid: float
+    ask: float
+    mid: float
+    oracle_px: float
+    spread_bps: float
+    funding_rate: float   # hourly HL funding rate (longs pay positive rates)
+    next_funding_ts: int  # next top-of-hour UTC unix seconds
+    open_interest: float
+    recent_bars: tuple[Candle, ...] = ()
+
+
+@dataclass(frozen=True)
+class Position:
+    """Current open position in one asset."""
+
+    asset: str
+    qty: float             # signed base asset units (>0 long, <0 short)
+    avg_entry: float       # volume-weighted entry price (0.0 when flat)
+    unrealized_pnl: float
+    notional: float        # abs(qty) * mid
+
+
+@dataclass(frozen=True)
+class OpenOrder:
+    """A resting post-only passive limit order."""
+
+    asset: str
+    side: Literal["BUY", "SELL"]
+    price: float
+    size: float  # positive base asset units
+    placed_ts: int
+
+
+@dataclass(frozen=True)
+class PortfolioState:
+    """Current portfolio snapshot passed to a strategy."""
+
+    equity: float
+    cash: float
+    positions: dict[str, Position]
+    open_orders: dict[str, tuple[OpenOrder, ...]]
+    gross_exposure: float  # sum(|notional|) / equity
+    net_exposure: float    # sum(qty * mid) / equity
+
+
+@dataclass(frozen=True)
+class RiskConfig:
+    """Hard risk limits and fee schedule enforced by the simulator."""
+
+    start_equity: float = 1_000_000.0
+    max_leverage: float = 1.00           # max gross notional / equity
+    max_asset_weight: float = 0.25       # max |notional| / equity per asset
+    taker_fee: float = 0.00045           # 4.5 bps taker fee
+    maker_rebate: float = -0.00015       # -1.5 bps maker rebate (negative = earned)
+    min_trade_usd: float = 100.0         # skip taker dust unless flattening to 0
+    max_limit_orders_per_side: int = 2   # max resting passive quotes per side per asset
+
+
+@dataclass(frozen=True)
+class State:
+    """Canonical input passed to Strategy.decide(state) on every 1m tick."""
+
+    ts: int  # UTC unix seconds (aligned to 1m tick)
+    tick: int  # monotonic minute index (ts // 60)
+    signals: dict[str, AssetSignal]
+    markets: dict[str, MarketState]
+    portfolio: PortfolioState
+    risk: RiskConfig
+
+
+@dataclass(frozen=True)
+class LimitOrder:
+    """Desired post-only passive limit order."""
+
+    side: Literal["BUY", "SELL"]
+    price: float
+    size: float  # positive base asset units
+
+
+@dataclass(frozen=True)
+class AssetIntent:
+    """Per-asset cancel-and-replace intent returned by a strategy.
+
+    Modes:
+      - keep_existing=True: no-op on this tick; keep existing resting orders and
+        do not submit a taker rebalance. Useful for slower strategies (e.g. 5m, 1h).
+      - target_position != None: execute an immediate taker rebalance to reach
+        target_position (in signed base asset units), subject to risk caps.
+      - limit_orders: cancel previous resting orders and place up to
+        max_limit_orders_per_side post-only quotes per side.
+    """
+
+    target_position: float | None = None
+    limit_orders: tuple[LimitOrder, ...] = ()
+    keep_existing: bool = False
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class StrategyDecision:
+    """Canonical output returned by Strategy.decide(state)."""
+
+    intents: dict[str, AssetIntent] = field(default_factory=dict)
+    note: str = ""
+
+
+@runtime_checkable
+class Strategy(Protocol):
+    """Canonical interface implemented by every versioned strategy."""
+
+    version: str
+    name: str
+    description: str
+    source_path: str
+    live_since_utc: str
+
+    def decide(self, state: State) -> StrategyDecision:
+        """Return cancel-and-replace intents for the current 1-minute tick."""
+        ...

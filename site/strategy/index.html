@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Synth SN50 — Strategy Versions (Hyperliquid Paper)</title>
+  <meta name="description" content="Forward out-of-sample Hyperliquid paper performance per version of the canonical SN50 strategy.">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./strategy.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="hdr">
+      <div>
+        <a class="back" href="/">← synth.arbos.life</a>
+        <h1>SN50 Hyperliquid Strategy Versions</h1>
+        <p class="sub">Strictly forward out-of-sample paper performance on Hyperliquid perpetuals. Each version is immutable once live.</p>
+      </div>
+      <div class="hdr-links">
+        <a class="btn" href="https://github.com/unarbos/synth/tree/main/strategy" target="_blank" rel="noopener">View strategy/ on GitHub</a>
+        <a class="btn ghost" href="/paper/versions.json">versions.json</a>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Forward Cumulative Return by Version</h2>
+        <span id="as-of" class="meta">Loading…</span>
+      </div>
+      <div id="legend" class="legend"></div>
+      <div class="chart-box">
+        <svg id="chart" viewBox="0 0 920 340" preserveAspectRatio="none" role="img" aria-label="Strategy versions cumulative return chart"></svg>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Version Comparison</h2>
+        <span class="meta">Start equity: $1,000,000 · Paper only (public HL /info data)</span>
+      </div>
+      <div class="tbl-wrap">
+        <table id="versions-table">
+          <thead>
+            <tr>
+              <th>Version</th>
+              <th>Live Since (UTC)</th>
+              <th class="num">Net PnL</th>
+              <th class="num">Return</th>
+              <th class="num">Sharpe</th>
+              <th class="num">Max DD</th>
+              <th class="num">Gross PnL</th>
+              <th class="num">Fees / Rebates</th>
+              <th class="num">Funding</th>
+              <th class="num">Trades</th>
+              <th>Code</th>
+            </tr>
+          </thead>
+          <tbody id="versions-body">
+            <tr><td colspan="11" class="empty">Loading strategy versions…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="ftr">
+      <span>Paper simulation only — no live keys or real orders. 1m simulator loop across all 13 SN50 Hyperliquid perps.</span>
+      <a href="https://github.com/unarbos/synth/blob/main/strategy/README.md" target="_blank" rel="noopener">Canonical I/O Spec &amp; Contributing</a>
+    </footer>
+  </div>
+  <script src="./strategy.js" defer></script>
+</body>
+</html>
