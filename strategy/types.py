@@ -51,6 +51,45 @@ HL_SYMBOLS: dict[str, tuple[str, str]] = {
     "WTIOIL": ("xyz", "xyz:CL"),
 }
 
+# Verified Hyperliquid Tier-0 fee schedule: asset -> (taker_fee, maker_fee).
+# Positive values are fees PAID (Hyperliquid Tier 0 charges maker fees, not rebates).
+# - Main-dex crypto perps: 4.5 bps taker / +1.5 bps maker
+# - HIP-3 xyz growthMode=enabled perps: 0.9 bps taker / +0.3 bps maker
+# - HIP-3 xyz non-growthMode (xyz:GOLD): 9.0 bps taker / +3.0 bps maker
+HL_FEE_SCHEDULE: dict[str, tuple[float, float]] = {
+    "BTC": (0.00045, 0.00015),
+    "ETH": (0.00045, 0.00015),
+    "SOL": (0.00045, 0.00015),
+    "XRP": (0.00045, 0.00015),
+    "HYPE": (0.00045, 0.00015),
+    "NVDAX": (0.00009, 0.00003),
+    "AAPLX": (0.00009, 0.00003),
+    "TSLAX": (0.00009, 0.00003),
+    "GOOGLX": (0.00009, 0.00003),
+    "SPCX": (0.00009, 0.00003),
+    "SP500": (0.00009, 0.00003),
+    "WTIOIL": (0.00009, 0.00003),
+    "XAU": (0.00090, 0.00030),
+}
+
+# Verified Hyperliquid szDecimals per asset (used for perp tick-size rounding:
+# max 5 significant figures and max (6 - szDecimals) decimal places; integers allowed).
+HL_SZ_DECIMALS: dict[str, int] = {
+    "BTC": 5,
+    "ETH": 4,
+    "SOL": 2,
+    "XRP": 0,
+    "HYPE": 2,
+    "NVDAX": 3,
+    "AAPLX": 3,
+    "TSLAX": 3,
+    "GOOGLX": 3,
+    "SPCX": 3,
+    "SP500": 3,
+    "XAU": 4,
+    "WTIOIL": 3,
+}
+
 QUANTILE_KEYS: tuple[str, ...] = ("p05", "p10", "p25", "p50", "p75", "p90", "p95")
 QUANTILE_PROBS: tuple[float, ...] = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95)
 
@@ -118,6 +157,8 @@ class MarketState:
     next_funding_ts: int  # next top-of-hour UTC unix seconds
     open_interest: float
     recent_bars: tuple[Candle, ...] = ()
+    bids: tuple[tuple[float, float], ...] = ()  # top-20 L2 bids ((px, sz), ...) desc
+    asks: tuple[tuple[float, float], ...] = ()  # top-20 L2 asks ((px, sz), ...) asc
 
 
 @dataclass(frozen=True)
@@ -161,8 +202,10 @@ class RiskConfig:
     start_equity: float = 1_000_000.0
     max_leverage: float = 1.00           # max gross notional / equity
     max_asset_weight: float = 0.25       # max |notional| / equity per asset
-    taker_fee: float = 0.00045           # 4.5 bps taker fee
-    maker_rebate: float = -0.00015       # -1.5 bps maker rebate (negative = earned)
+    taker_fee: float = 0.00045           # 4.5 bps default taker fee (fallback)
+    maker_fee: float = 0.00015           # +1.5 bps default Tier-0 maker fee (positive = paid)
+    use_asset_fee_schedule: bool = True  # use per-asset HL_FEE_SCHEDULE when available
+    passive_volume_cap_frac: float = 0.10  # max fraction of 1m bar volume fillable per side
     min_trade_usd: float = 100.0         # skip taker dust unless flattening to 0
     max_limit_orders_per_side: int = 2   # max resting passive quotes per side per asset
 

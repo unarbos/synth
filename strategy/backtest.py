@@ -1,23 +1,31 @@
 """Deterministic 1-minute historical backtester for canonical SN50 strategies.
 
-Replays real historical SN50 ensemble signals + real 1-minute Hyperliquid mid
-snapshots + real hourly Hyperliquid funding rates through the exact same
-Simulator engine used in live forward paper trading.
+Replays real historical SN50 ensemble signals (with empirical binned tail
+probabilities from bx.sqlite where available), real 1-minute Hyperliquid OHLCV
+bars (candleSnapshot), and real hourly Hyperliquid funding rates through the
+exact same Simulator engine used in live forward paper trading.
 
-Conservative fill assumptions:
-  - Taker orders pay simulated L1 touch (default 1.0 bps half-spread = 2.0 bps
-    full spread) plus 4.5 bps Hyperliquid taker fee.
-  - Passive post-only limit orders fill ONLY when consecutive 1-minute recorded
-    mids trade strictly through the resting limit price (bar.low < bid or
-    bar.high > ask) with zero invented intrabar wicks, earning the -1.5 bps
-    Hyperliquid maker rebate.
-  - Hourly Hyperliquid funding accrues on every UTC hour boundary from real
-    Hyperliquid fundingHistory (falling back to paper.sqlite funding_events
-    when run offline).
+Honest execution model:
+  - Per-asset Hyperliquid Tier-0 fees (both positive = cost paid):
+      * Main-dex crypto (BTC, ETH, SOL, XRP, HYPE): 4.5 bps taker / +1.5 bps maker
+      * HIP-3 xyz growthMode: 0.9 bps taker / +0.3 bps maker
+      * HIP-3 xyz non-growthMode (XAU): 9.0 bps taker / +3.0 bps maker
+  - Taker orders use L1 touch fallback (default 1.0 bps half-spread = 2.0 bps
+    full spread) because historical top-20 l2Book depth was not recorded prior
+    to live runner deployment; documented explicitly in backtest metadata.
+  - Passive post-only limit orders are tick-rounded per Hyperliquid perp rules,
+    fill ONLY when the real 1m bar strictly trades through the limit price
+    (bar.low < bid or bar.high > ask), are capped at 10% of real 1m bar.volume
+    per side per asset, keep partial remainders resting, and pay +1.5 bps maker
+    fees (main-dex crypto).
+  - Hourly Hyperliquid funding accrues on UTC hour boundaries using the
+    pre-rollover settled rate (zero lookahead).
 
 Usage:
   PYTHONPATH=. python3 -m strategy.backtest \
     --paper-db /var/lib/sn50-paper/paper.sqlite \
+    --bx-db /srv/sn50/bx/data/bx.sqlite \
+    --cache-dir /srv/sn50/strategy-runner/cache \
     --versions v0_baseline v1_tail_gated_mm v2_tail_gated_carry \
     --out /srv/sn50/strategy-runner/backtests.json
 """
@@ -29,18 +37,22 @@ import json
 import math
 import os
 import sqlite3
+import struct
 import tempfile
 import time
 import urllib.request
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .registry import build_strategy, github_source_url, list_versions
 from .simulator import Mark, Simulator, compute_metrics
 from .types import (
     ASSETS_1H,
+    HL_FEE_SCHEDULE,
     HL_SYMBOLS,
+    QUANTILE_KEYS,
+    QUANTILE_PROBS,
     AssetSignal,
     Candle,
     EnsembleDistribution,
@@ -48,7 +60,7 @@ from .types import (
     RiskConfig,
 )
 
-# Standard normal quantiles for (p05, p10, p25, p50, p75, p90, p95)
+# Standard normal quantiles for fallback when a round has no bx.sqlite binned counts
 _NORMAL_Z: dict[str, float] = {
     "p05": -1.6448536269514722,
     "p10": -1.2815515655446004,
@@ -61,6 +73,14 @@ _NORMAL_Z: dict[str, float] = {
 _NORMAL_2SIGMA_TAIL = 0.022750131948179195
 HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 
+# Exact BX 32-bin standardized log-return grid (matches sn50/bx_density.py)
+_BX_EDGES: tuple[float, ...] = (
+    (-math.inf,) + tuple(round(-6.0 + 0.4 * i, 6) for i in range(31)) + (math.inf,)
+)
+_BX_MID: tuple[float, ...] = (
+    (-6.2,) + tuple((_BX_EDGES[i] + _BX_EDGES[i + 1]) / 2.0 for i in range(1, 31)) + (6.2,)
+)
+
 
 @dataclass
 class HistoricalTape:
@@ -71,9 +91,32 @@ class HistoricalTape:
     mids_by_ts: dict[int, dict[str, float]]
     # asset -> sorted list of (round_T, EnsembleDistribution)
     signals_by_asset: dict[str, list[tuple[int, EnsembleDistribution]]]
-    # asset -> {hour_ts: hourly_funding_rate}
+    # asset -> {hour_ts: hourly_funding_rate} where hour_ts is the settlement timestamp
     funding_by_asset: dict[str, dict[int, float]]
     half_spread_bps: float = 1.0
+    # asset -> {bar_start_ts: Candle} (real 1m OHLCV bars from HL candleSnapshot)
+    candles_by_asset: dict[str, dict[int, Candle]] = field(default_factory=dict)
+    candle_source: str = "synthetic_mids"
+    n_signals_total: int = 0
+    n_signals_real_tails: int = 0
+    n_signals_normal_fallback: int = 0
+
+
+def _hl_post(payload: dict[str, Any], timeout_s: float = 20.0) -> Any:
+    raw = json.dumps(payload).encode()
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(
+                HL_INFO_URL,
+                data=raw,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return json.loads(resp.read().decode())
+        except Exception:
+            if attempt == 3:
+                raise
+            time.sleep(0.5 * (attempt + 1))
 
 
 def fetch_hl_funding_history(
@@ -84,25 +127,21 @@ def fetch_hl_funding_history(
 ) -> dict[str, dict[int, float]]:
     """Fetch complete paginated hourly funding history from Hyperliquid public API."""
     out: dict[str, dict[int, float]] = {}
-    end_ms = (end_ts + 3600) * 1000
+    end_ms = (end_ts + 7200) * 1000
     for asset in assets:
         coin = HL_SYMBOLS[asset][1]
         rates: dict[int, float] = {}
         cur_ms = (start_ts - 3600) * 1000
-        for _ in range(20):
-            payload = json.dumps({
-                "type": "fundingHistory",
-                "coin": coin,
-                "startTime": cur_ms,
-                "endTime": end_ms,
-            }).encode()
-            req = urllib.request.Request(
-                HL_INFO_URL,
-                data=payload,
-                headers={"Content-Type": "application/json"},
+        for _ in range(25):
+            rows = _hl_post(
+                {
+                    "type": "fundingHistory",
+                    "coin": coin,
+                    "startTime": cur_ms,
+                    "endTime": end_ms,
+                },
+                timeout_s=timeout_s,
             )
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                rows = json.loads(resp.read().decode())
             if not rows:
                 break
             max_t = cur_ms
@@ -119,6 +158,213 @@ def fetch_hl_funding_history(
     return out
 
 
+def fetch_hl_candles_1m(
+    assets: tuple[str, ...],
+    start_ts: int,
+    end_ts: int,
+    cache_dir: str | None = None,
+    timeout_s: float = 20.0,
+) -> dict[str, dict[int, Candle]]:
+    """Fetch paginated real 1m Hyperliquid OHLCV candles with optional on-disk cache."""
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+
+    aligned_start = (start_ts // 60) * 60 - 60
+    aligned_end = (end_ts // 60) * 60 + 60
+    out: dict[str, dict[int, Candle]] = {}
+
+    for asset in assets:
+        coin = HL_SYMBOLS[asset][1]
+        bars: dict[int, Candle] = {}
+        cache_path = (
+            os.path.join(cache_dir, f"hl_candles_1m_{asset}.json") if cache_dir else None
+        )
+        if cache_path and os.path.exists(cache_path):
+            try:
+                with open(cache_path) as f:
+                    cached = json.load(f)
+                for row in cached:
+                    c = Candle(
+                        ts=int(row[0]),
+                        open=float(row[1]),
+                        high=float(row[2]),
+                        low=float(row[3]),
+                        close=float(row[4]),
+                        volume=float(row[5]),
+                    )
+                    bars[c.ts] = c
+            except Exception:
+                bars = {}
+
+        # Determine if cache already covers [aligned_start, aligned_end]
+        need_fetch = True
+        if bars:
+            min_ts = min(bars)
+            max_ts = max(bars)
+            if min_ts <= aligned_start + 120 and max_ts >= aligned_end - 120:
+                need_fetch = False
+
+        if need_fetch:
+            # HL candleSnapshot returns up to 5000 1m bars (~3.47 days) per request.
+            # Paginate in 3-day chunks (4320 minutes) for deterministic complete coverage.
+            chunk_s = 4320 * 60
+            cur = aligned_start
+            while cur <= aligned_end:
+                chunk_end = min(aligned_end, cur + chunk_s)
+                rows = _hl_post(
+                    {
+                        "type": "candleSnapshot",
+                        "req": {
+                            "coin": coin,
+                            "interval": "1m",
+                            "startTime": int(cur * 1000),
+                            "endTime": int(chunk_end * 1000),
+                        },
+                    },
+                    timeout_s=timeout_s,
+                )
+                if isinstance(rows, list):
+                    for r in rows:
+                        bar_ts = (int(r["t"]) // 1000 // 60) * 60
+                        bars[bar_ts] = Candle(
+                            ts=bar_ts,
+                            open=float(r["o"]),
+                            high=float(r["h"]),
+                            low=float(r["l"]),
+                            close=float(r["c"]),
+                            volume=float(r.get("v", 0.0)),
+                        )
+                cur = chunk_end + 60
+                time.sleep(0.05)
+
+            if cache_path and bars:
+                fd, tmp = tempfile.mkstemp(dir=cache_dir, prefix=f".candles_{asset}.")
+                with os.fdopen(fd, "w") as f:
+                    json.dump(
+                        [
+                            [c.ts, c.open, c.high, c.low, c.close, c.volume]
+                            for _, c in sorted(bars.items())
+                        ],
+                        f,
+                        separators=(",", ":"),
+                    )
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, cache_path)
+
+        out[asset] = bars
+    return out
+
+
+def _distribution_stats_from_bx_counts(
+    blobs: list[bytes],
+    sigma_1h: float,
+) -> tuple[dict[str, float], float, float, float] | None:
+    """Compute (quantiles, skew, left_tail_prob, right_tail_prob) from bx.sqlite 1h counts.
+
+    Each blob in bx.sqlite ens(comp='1h') is a (4, 32) uint16 array for horizons
+    [5, 15, 30, 60] minutes; slice [96:128] is the 60-minute (1h) 32-bin histogram
+    over standardized log returns z = log(P_{t+60}/P_t) / sigma_1h.
+    """
+    if not blobs or sigma_1h <= 0.0:
+        return None
+    agg = [0.0] * 32
+    n_valid = 0
+    for blob in blobs:
+        if len(blob) != 256:
+            continue
+        vals = struct.unpack("<128H", blob)
+        c60 = vals[96:128]
+        s = sum(c60)
+        if s > 0:
+            inv_s = 1.0 / s
+            for j in range(32):
+                agg[j] += c60[j] * inv_s
+            n_valid += 1
+    tot = sum(agg)
+    if n_valid == 0 or tot <= 0.0:
+        return None
+
+    probs = [x / tot for x in agg]
+    sr = [math.expm1(m * sigma_1h) for m in _BX_MID]
+    mu = sum(p * r for p, r in zip(probs, sr))
+    var = sum(p * (r - mu) ** 2 for p, r in zip(probs, sr))
+    vol = math.sqrt(max(var, 1e-12))
+    m3 = sum(p * (r - mu) ** 3 for p, r in zip(probs, sr))
+    skew = (m3 / (vol ** 3)) if vol > 1e-12 else 0.0
+
+    left_tail = sum(p for p, r in zip(probs, sr) if r < -2.0 * vol)
+    right_tail = sum(p for p, r in zip(probs, sr) if r > 2.0 * vol)
+
+    # Interpolate empirical quantiles on bin midpoints
+    cdf: list[float] = []
+    acc = 0.0
+    for p in probs:
+        acc += p
+        cdf.append(acc)
+    quantiles: dict[str, float] = {}
+    for k, qp in zip(QUANTILE_KEYS, QUANTILE_PROBS):
+        q_val = sr[-1]
+        for idx, c_val in enumerate(cdf):
+            if c_val >= qp:
+                if idx == 0:
+                    q_val = sr[0]
+                else:
+                    c0 = cdf[idx - 1]
+                    frac = (qp - c0) / max(c_val - c0, 1e-12)
+                    q_val = sr[idx - 1] + frac * (sr[idx] - sr[idx - 1])
+                break
+        quantiles[k] = float(q_val)
+
+    return quantiles, float(skew), float(left_tail), float(right_tail)
+
+
+def load_bx_tail_stats(
+    bx_db_path: str,
+    assets: tuple[str, ...],
+    needed_keys: set[tuple[str, int]],
+) -> dict[tuple[str, int], tuple[dict[str, float], float, float, float]]:
+    """Load real empirical 1h quantiles, skew, and tail probabilities from bx.sqlite."""
+    if not bx_db_path or not os.path.exists(bx_db_path) or not needed_keys:
+        return {}
+
+    min_t = min(t for _, t in needed_keys)
+    max_t = max(t for _, t in needed_keys)
+    placeholders = ",".join("?" for _ in assets)
+
+    conn = sqlite3.connect(f"file:{bx_db_path}?mode=ro", uri=True, timeout=30)
+    try:
+        sigma_map: dict[tuple[str, int], float] = {}
+        for asset, round_t, sigma in conn.execute(
+            f"""SELECT asset, T, sigma FROM rmeta
+                WHERE comp='1h' AND asset IN ({placeholders})
+                  AND T >= ? AND T <= ? AND sigma IS NOT NULL AND sigma > 0""",
+            (*assets, min_t, max_t),
+        ):
+            key = (str(asset), int(round_t))
+            if key in needed_keys:
+                sigma_map[key] = float(sigma)
+
+        blobs_by_key: dict[tuple[str, int], list[bytes]] = defaultdict(list)
+        for asset, round_t, blob in conn.execute(
+            f"""SELECT asset, T, counts FROM ens
+                WHERE comp='1h' AND asset IN ({placeholders})
+                  AND T >= ? AND T <= ?""",
+            (*assets, min_t, max_t),
+        ):
+            key = (str(asset), int(round_t))
+            if key in sigma_map and blob is not None:
+                blobs_by_key[key].append(bytes(blob))
+    finally:
+        conn.close()
+
+    out: dict[tuple[str, int], tuple[dict[str, float], float, float, float]] = {}
+    for key, blobs in blobs_by_key.items():
+        stats = _distribution_stats_from_bx_counts(blobs, sigma_map[key])
+        if stats is not None:
+            out[key] = stats
+    return out
+
+
 def _make_distribution(
     round_ts: int,
     n_miners: int,
@@ -128,8 +374,16 @@ def _make_distribution(
     p_up: float,
     house_vol: float | None,
     house_p_up: float | None,
+    real_stats: tuple[dict[str, float], float, float, float] | None = None,
 ) -> EnsembleDistribution:
-    quantiles = {k: mu + z * vol for k, z in _NORMAL_Z.items()}
+    if real_stats is not None:
+        quantiles, skew, left_tail, right_tail = real_stats
+    else:
+        quantiles = {k: mu + z * vol for k, z in _NORMAL_Z.items()}
+        skew = 0.0
+        left_tail = _NORMAL_2SIGMA_TAIL
+        right_tail = _NORMAL_2SIGMA_TAIL
+
     return EnsembleDistribution(
         horizon="1h",
         round_ts=round_ts,
@@ -138,10 +392,10 @@ def _make_distribution(
         mean_ret=mu,
         vol=vol,
         p_up=p_up,
-        skew=0.0,
+        skew=skew,
         quantiles=quantiles,
-        left_tail_prob=_NORMAL_2SIGMA_TAIL,
-        right_tail_prob=_NORMAL_2SIGMA_TAIL,
+        left_tail_prob=left_tail,
+        right_tail_prob=right_tail,
         dispersion=0.0,
         house_vol=house_vol,
         house_p_up=house_p_up,
@@ -152,9 +406,12 @@ def load_tape_from_paper_db(
     paper_db_path: str,
     assets: tuple[str, ...] = ASSETS_1H,
     fetch_hl_funding: bool = True,
+    fetch_hl_candles: bool = True,
     half_spread_bps: float = 1.0,
+    bx_db_path: str | None = "/srv/sn50/bx/data/bx.sqlite",
+    cache_dir: str | None = None,
 ) -> HistoricalTape:
-    """Load real 1m Hyperliquid mids, hourly ensemble signals, and funding rates."""
+    """Load real 1m Hyperliquid mids/candles, hourly ensemble signals (+BX tails), and funding."""
     conn = sqlite3.connect(f"file:{paper_db_path}?mode=ro", uri=True, timeout=30)
     try:
         placeholders = ",".join("?" for _ in assets)
@@ -172,28 +429,13 @@ def load_tape_from_paper_db(
         if not timestamps:
             raise ValueError(f"No asset_marks found in {paper_db_path}")
 
-        signals_by_asset: dict[str, list[tuple[int, EnsembleDistribution]]] = defaultdict(list)
-        for row in conn.execute(
+        raw_signals = conn.execute(
             f"""SELECT round_T, asset, n_miners, weight_mode, mu, vol, p_up, house_vol, house_p_up
                 FROM signals
                 WHERE book='ensemble' AND asset IN ({placeholders})
                 ORDER BY round_T ASC""",
             assets,
-        ):
-            round_t, asset, n_miners, wmode, mu, vol, p_up, h_vol, h_pup = row
-            if vol is None or vol <= 0 or mu is None:
-                continue
-            dist = _make_distribution(
-                round_ts=int(round_t),
-                n_miners=int(n_miners or 0),
-                weight_mode=str(wmode or "credit"),
-                mu=float(mu),
-                vol=float(vol),
-                p_up=float(p_up if p_up is not None else 0.5),
-                house_vol=float(h_vol) if h_vol is not None else None,
-                house_p_up=float(h_pup) if h_pup is not None else None,
-            )
-            signals_by_asset[str(asset)].append((int(round_t), dist))
+        ).fetchall()
 
         # Load DB funding as fallback / baseline
         funding_by_asset: dict[str, dict[int, float]] = defaultdict(dict)
@@ -208,6 +450,43 @@ def load_tape_from_paper_db(
     finally:
         conn.close()
 
+    # Load real ensemble tail probabilities & quantiles from bx.sqlite when present
+    needed_keys = {
+        (str(row[1]), int(row[0]))
+        for row in raw_signals
+        if row[5] is not None and row[5] > 0 and row[4] is not None
+    }
+    bx_stats = (
+        load_bx_tail_stats(bx_db_path, assets, needed_keys)
+        if (bx_db_path and os.path.exists(bx_db_path))
+        else {}
+    )
+
+    signals_by_asset: dict[str, list[tuple[int, EnsembleDistribution]]] = defaultdict(list)
+    n_total = 0
+    n_real = 0
+    for row in raw_signals:
+        round_t, asset, n_miners, wmode, mu, vol, p_up, h_vol, h_pup = row
+        if vol is None or vol <= 0 or mu is None:
+            continue
+        key = (str(asset), int(round_t))
+        real_s = bx_stats.get(key)
+        n_total += 1
+        if real_s is not None:
+            n_real += 1
+        dist = _make_distribution(
+            round_ts=int(round_t),
+            n_miners=int(n_miners or 0),
+            weight_mode=str(wmode or "credit"),
+            mu=float(mu),
+            vol=float(vol),
+            p_up=float(p_up if p_up is not None else 0.5),
+            house_vol=float(h_vol) if h_vol is not None else None,
+            house_p_up=float(h_pup) if h_pup is not None else None,
+            real_stats=real_s,
+        )
+        signals_by_asset[str(asset)].append((int(round_t), dist))
+
     if fetch_hl_funding:
         try:
             hl_rates = fetch_hl_funding_history(assets, timestamps[0], timestamps[-1])
@@ -217,6 +496,18 @@ def load_tape_from_paper_db(
         except Exception as exc:
             print(f"[backtest] warning: HL fundingHistory fetch failed ({exc}); using DB funding fallback")
 
+    candles_by_asset: dict[str, dict[int, Candle]] = {}
+    candle_source = "synthetic_mids"
+    if fetch_hl_candles:
+        try:
+            candles_by_asset = fetch_hl_candles_1m(
+                assets, timestamps[0], timestamps[-1], cache_dir=cache_dir
+            )
+            if any(candles_by_asset.values()):
+                candle_source = "hl_candleSnapshot_1m"
+        except Exception as exc:
+            print(f"[backtest] warning: HL candleSnapshot fetch failed ({exc}); using synthetic bars")
+
     return HistoricalTape(
         timestamps=timestamps,
         assets=assets,
@@ -224,6 +515,11 @@ def load_tape_from_paper_db(
         signals_by_asset=dict(signals_by_asset),
         funding_by_asset=dict(funding_by_asset),
         half_spread_bps=half_spread_bps,
+        candles_by_asset=candles_by_asset,
+        candle_source=candle_source,
+        n_signals_total=n_total,
+        n_signals_real_tails=n_real,
+        n_signals_normal_fallback=n_total - n_real,
     )
 
 
@@ -263,8 +559,10 @@ def run_backtest(
     last_funding_rate: dict[str, float] = {a: 0.0 for a in tape.assets}
 
     for ts in tape.timestamps:
+        aligned_ts = (ts // 60) * 60
         cur_mids = tape.mids_by_ts.get(ts, {})
-        hour_ts = (ts // 3600) * 3600
+        hour_ts = (aligned_ts // 3600) * 3600
+        next_hour_ts = hour_ts + 3600
 
         markets: dict[str, MarketState] = {}
         completed_bars: dict[str, Candle] = {}
@@ -275,27 +573,43 @@ def run_backtest(
             if mid is None or mid <= 0:
                 continue
 
-            # Funding rate for current hour (carry forward last known if missing)
+            # Funding rate that will settle at next_hour_ts (HL stamps fundingHistory
+            # at the settlement hour boundary). When aligned_ts rolls over to
+            # next_hour_ts, Simulator._process_funding settles using the prior tick's
+            # funding_rate (no lookahead).
             f_map = tape.funding_by_asset.get(a, {})
-            if hour_ts in f_map:
+            if next_hour_ts in f_map:
+                last_funding_rate[a] = f_map[next_hour_ts]
+            elif hour_ts in f_map:
                 last_funding_rate[a] = f_map[hour_ts]
             f_rate = last_funding_rate[a]
 
-            prev_mid = prev_mids.get(a)
-            if prev_mid is not None and prev_mid > 0:
-                bar = Candle(
-                    ts=ts - 60,
-                    open=prev_mid,
-                    high=max(prev_mid, mid),
-                    low=min(prev_mid, mid),
-                    close=mid,
-                    volume=0.0,
-                )
+            # Real 1m HL OHLCV bar for the just-completed minute (aligned_ts - 60)
+            bar_ts = aligned_ts - 60
+            real_bar = tape.candles_by_asset.get(a, {}).get(bar_ts)
+            if real_bar is not None:
+                bar = real_bar
                 completed_bars[a] = bar
                 buf = recent_bars[a]
                 buf.append(bar)
                 if len(buf) > 30:
                     del buf[:-30]
+            else:
+                prev_mid = prev_mids.get(a)
+                if prev_mid is not None and prev_mid > 0:
+                    bar = Candle(
+                        ts=bar_ts,
+                        open=prev_mid,
+                        high=max(prev_mid, mid),
+                        low=min(prev_mid, mid),
+                        close=mid,
+                        volume=0.0,
+                    )
+                    completed_bars[a] = bar
+                    buf = recent_bars[a]
+                    buf.append(bar)
+                    if len(buf) > 30:
+                        del buf[:-30]
 
             prev_mids[a] = mid
             bid = mid * (1.0 - half_sp)
@@ -310,9 +624,11 @@ def run_backtest(
                 oracle_px=mid,
                 spread_bps=2.0 * tape.half_spread_bps,
                 funding_rate=f_rate,
-                next_funding_ts=hour_ts + 3600,
+                next_funding_ts=next_hour_ts,
                 open_interest=0.0,
                 recent_bars=tuple(recent_bars[a]),
+                bids=(),
+                asks=(),
             )
 
             # Latest signal with round_T <= ts (no lookahead!)
@@ -322,8 +638,6 @@ def run_backtest(
             prev_h1 = sig_list_map[a][idx - 1][1] if idx >= 1 else None
             signals[a] = AssetSignal(asset=a, h1=h1, prev_h1=prev_h1)
 
-        # Align tick timestamp to minute boundary so tick % N works cleanly
-        aligned_ts = (ts // 60) * 60
         sim.step(aligned_ts, signals, markets, completed_bars=completed_bars)
 
     metrics = compute_metrics(sim.marks, start_equity=risk.start_equity)
@@ -344,6 +658,16 @@ def run_backtest(
         "backtest_window_utc": [t0_utc, t1_utc],
         "start_equity_usd": risk.start_equity,
         "source": "backtest",
+        "execution_assumptions": {
+            "fee_schedule": {a: list(HL_FEE_SCHEDULE[a]) for a in tape.assets if a in HL_FEE_SCHEDULE},
+            "passive_volume_cap_frac": risk.passive_volume_cap_frac,
+            "taker_execution_model": "touch_fallback_no_historical_l2book",
+            "half_spread_bps": tape.half_spread_bps,
+            "candle_source": tape.candle_source,
+            "signals_total": tape.n_signals_total,
+            "signals_real_tails": tape.n_signals_real_tails,
+            "signals_normal_fallback": tape.n_signals_normal_fallback,
+        },
         "metrics": {
             **metrics,
             "n_maker_fills": n_maker,
@@ -356,9 +680,12 @@ def run_backtest(
 def main() -> None:
     ap = argparse.ArgumentParser(description="Backtest versioned SN50 Hyperliquid strategies")
     ap.add_argument("--paper-db", default="/var/lib/sn50-paper/paper.sqlite")
+    ap.add_argument("--bx-db", default="/srv/sn50/bx/data/bx.sqlite")
+    ap.add_argument("--cache-dir", default="/srv/sn50/strategy-runner/cache")
     ap.add_argument("--versions", nargs="*", default=list(list_versions()))
     ap.add_argument("--half-spread-bps", type=float, default=1.0)
     ap.add_argument("--no-hl-funding", action="store_true")
+    ap.add_argument("--no-hl-candles", action="store_true")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
@@ -366,11 +693,18 @@ def main() -> None:
         args.paper_db,
         assets=ASSETS_1H,
         fetch_hl_funding=not args.no_hl_funding,
+        fetch_hl_candles=not args.no_hl_candles,
         half_spread_bps=args.half_spread_bps,
+        bx_db_path=args.bx_db,
+        cache_dir=args.cache_dir or None,
     )
     t0_s = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(tape.timestamps[0]))
     t1_s = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(tape.timestamps[-1]))
-    print(f"Tape loaded: {len(tape.timestamps)} 1m marks ({t0_s} .. {t1_s}), assets={list(tape.assets)}")
+    print(
+        f"Tape loaded: {len(tape.timestamps)} 1m marks ({t0_s} .. {t1_s}), "
+        f"assets={list(tape.assets)}, candles={tape.candle_source}, "
+        f"real_tails={tape.n_signals_real_tails}/{tape.n_signals_total}"
+    )
 
     results: list[dict[str, Any]] = []
     for ver in args.versions:
@@ -395,6 +729,14 @@ def main() -> None:
             ],
             "n_ticks": len(tape.timestamps),
             "half_spread_bps": args.half_spread_bps,
+            "candle_source": tape.candle_source,
+            "taker_execution_model": "touch_fallback_no_historical_l2book",
+            "passive_volume_cap_frac": RiskConfig().passive_volume_cap_frac,
+            "tails_coverage": {
+                "total": tape.n_signals_total,
+                "real_bx": tape.n_signals_real_tails,
+                "normal_fallback": tape.n_signals_normal_fallback,
+            },
             "versions": results,
         }
         out_dir = os.path.dirname(os.path.abspath(args.out))

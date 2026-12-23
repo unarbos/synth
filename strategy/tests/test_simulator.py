@@ -275,21 +275,21 @@ def test_passive_post_only_and_conservative_trade_through() -> None:
 
     # Tick 1: bar touches exact bid/ask (low == 49990, high == 50010) -> must NOT fill (strict trade-through)
     strat.keep = True
-    touch_bar = Candle(ts=t0, open=50_000.0, high=50_010.0, low=49_990.0, close=50_000.0)
+    touch_bar = Candle(ts=t0, open=50_000.0, high=50_010.0, low=49_990.0, close=50_000.0, volume=100.0)
     r1 = sim.step(t0 + 60, {}, markets, completed_bars={"BTC": touch_bar})
     assert len(r1.fills) == 0
     assert len(sim._open_orders["BTC"]) == 2
 
-    # Tick 2: bar strictly trades through bid (low = 49989.5 < 49990) -> BUY fills and earns maker rebate
-    through_bar = Candle(ts=t0 + 60, open=50_000.0, high=50_005.0, low=49_989.5, close=49_995.0)
+    # Tick 2: bar strictly trades through bid (low = 49989.5 < 49990) -> BUY fills and pays +1.5 bps Tier-0 maker fee
+    through_bar = Candle(ts=t0 + 60, open=50_000.0, high=50_005.0, low=49_989.5, close=49_995.0, volume=100.0)
     r2 = sim.step(t0 + 120, {}, markets, completed_bars={"BTC": through_bar})
     assert len(r2.fills) == 1
     fill = r2.fills[0]
     assert fill.liquidity == "maker"
     assert fill.side == "BUY"
     assert fill.price == 49_990.0
-    assert fill.fee < 0.0  # maker rebate is negative fee (cash credit)
-    assert fill.fee == pytest.approx(-49_990.0 * 0.00015, rel=1e-9)
+    assert fill.fee > 0.0  # Hyperliquid Tier-0 charges positive maker fee
+    assert fill.fee == pytest.approx(49_990.0 * 0.00015, rel=1e-9)
     assert sim._ledger["BTC"].qty == pytest.approx(1.0)
     assert sim.n_maker_fills == 1
 
@@ -316,7 +316,7 @@ def test_risk_caps_enforced_on_taker_and_passive() -> None:
     sim2 = Simulator(strat, risk=RiskConfig(max_asset_weight=0.25, max_leverage=1.0))
     sim2.step(1_766_500_860, {}, markets)
     strat.keep = True
-    bar = Candle(ts=1_766_500_860, open=50_000.0, high=50_000.0, low=49_900.0, close=49_950.0)
+    bar = Candle(ts=1_766_500_860, open=50_000.0, high=50_000.0, low=49_900.0, close=49_950.0, volume=1000.0)
     sim2.step(1_766_500_920, {}, markets, completed_bars={"BTC": bar})
     # Clipped to max_asset_weight (25% of $1M / $50k = 5 BTC)
     assert sim2._ledger["BTC"].qty == pytest.approx(5.0, rel=1e-9)
@@ -388,3 +388,243 @@ def test_sqlite_persistence_roundtrip() -> None:
         assert sims2["v0_baseline"]._ledger["BTC"].qty == pytest.approx(sim._ledger["BTC"].qty)
         assert sims2["v0_baseline"].n_trades == sim.n_trades
         conn2.close()
+
+
+def test_per_asset_hl_fee_schedule_taker_and_maker() -> None:
+    """Fix #1 & #2: Tier-0 positive maker fees and per-asset HL fee schedule."""
+    class _MultiAssetStrat:
+        version = "test_fees"
+        name = "Fees"
+        description = "Test per-asset fees"
+        source_path = "strategy/tests/test_simulator.py"
+        live_since_utc = "2026-12-23T00:00:00Z"
+
+        def __init__(self) -> None:
+            self.step_n = 0
+
+        def decide(self, state: State) -> StrategyDecision:
+            self.step_n += 1
+            if self.step_n == 1:
+                return StrategyDecision(intents={
+                    "BTC": AssetIntent(target_position=1.0),
+                    "NVDAX": AssetIntent(target_position=100.0),
+                    "XAU": AssetIntent(target_position=10.0),
+                })
+            if self.step_n == 2:
+                return StrategyDecision(intents={
+                    "BTC": AssetIntent(limit_orders=(LimitOrder(side="BUY", price=49_990.0, size=1.0),)),
+                    "NVDAX": AssetIntent(limit_orders=(LimitOrder(side="BUY", price=134.9, size=100.0),)),
+                    "XAU": AssetIntent(limit_orders=(LimitOrder(side="BUY", price=3_579.0, size=10.0),)),
+                })
+            return StrategyDecision(intents={a: AssetIntent(keep_existing=True) for a in ("BTC", "NVDAX", "XAU")})
+
+    markets = _all_markets({"BTC": 50_000.0, "NVDAX": 135.0, "XAU": 3_580.0})
+    sim = Simulator(_MultiAssetStrat(), risk=RiskConfig())
+    t0 = 1_766_500_860
+
+    r1 = sim.step(t0, {}, markets)
+    by_asset_t = {f.asset: f for f in r1.fills}
+    assert by_asset_t["BTC"].fee == pytest.approx(by_asset_t["BTC"].notional * 0.00045, rel=1e-9)
+    assert by_asset_t["NVDAX"].fee == pytest.approx(by_asset_t["NVDAX"].notional * 0.00009, rel=1e-9)
+    assert by_asset_t["XAU"].fee == pytest.approx(by_asset_t["XAU"].notional * 0.00090, rel=1e-9)
+
+    sim.step(t0 + 60, {}, markets)
+    bars = {
+        "BTC": Candle(ts=t0 + 60, open=50_000.0, high=50_000.0, low=49_900.0, close=49_950.0, volume=100.0),
+        "NVDAX": Candle(ts=t0 + 60, open=135.0, high=135.0, low=134.0, close=134.5, volume=10_000.0),
+        "XAU": Candle(ts=t0 + 60, open=3_580.0, high=3_580.0, low=3_570.0, close=3_575.0, volume=1_000.0),
+    }
+    r3 = sim.step(t0 + 120, {}, markets, completed_bars=bars)
+    by_asset_m = {f.asset: f for f in r3.fills}
+    assert by_asset_m["BTC"].fee == pytest.approx(by_asset_m["BTC"].notional * 0.00015, rel=1e-9)
+    assert by_asset_m["NVDAX"].fee == pytest.approx(by_asset_m["NVDAX"].notional * 0.00003, rel=1e-9)
+    assert by_asset_m["XAU"].fee == pytest.approx(by_asset_m["XAU"].notional * 0.00030, rel=1e-9)
+    assert all(f.fee > 0.0 for f in r3.fills)
+
+
+def test_passive_volume_cap_shared_and_resting_remainders() -> None:
+    """Fix #3: 10% shared volume cap per side and unfilled remainders stay resting."""
+    markets = _all_markets({"BTC": 50_000.0})
+    strat = _PassiveQuoteStrategy(
+        orders=(
+            LimitOrder(side="BUY", price=49_990.0, size=1.0),
+            LimitOrder(side="BUY", price=49_980.0, size=1.0),
+        )
+    )
+    sim = Simulator(strat, risk=RiskConfig(passive_volume_cap_frac=0.10))
+    t0 = 1_766_500_860
+
+    sim.step(t0, {}, markets)
+    strat.keep = True
+
+    # Bar with volume=0 -> 0 fills, BOTH orders remain intact (never dropped!)
+    zero_bar = Candle(ts=t0, open=50_000.0, high=50_000.0, low=49_900.0, close=49_950.0, volume=0.0)
+    r1 = sim.step(t0 + 60, {}, markets, completed_bars={"BTC": zero_bar})
+    assert len(r1.fills) == 0
+    assert len(sim._open_orders["BTC"]) == 2
+    assert [o.size for o in sim._open_orders["BTC"]] == [1.0, 1.0]
+
+    # Bar with volume=12.0 -> 10% cap = 1.2 BTC total across both BUY orders:
+    # Order 1 fills 1.0 (fully filled), Order 2 fills 0.2 and keeps 0.8 resting!
+    partial_bar = Candle(ts=t0 + 60, open=50_000.0, high=50_000.0, low=49_900.0, close=49_950.0, volume=12.0)
+    r2 = sim.step(t0 + 120, {}, markets, completed_bars={"BTC": partial_bar})
+    assert len(r2.fills) == 2
+    assert r2.fills[0].qty == pytest.approx(1.0, rel=1e-9)
+    assert r2.fills[1].qty == pytest.approx(0.2, rel=1e-9)
+    assert sim._ledger["BTC"].qty == pytest.approx(1.2, rel=1e-9)
+    assert len(sim._open_orders["BTC"]) == 1
+    assert sim._open_orders["BTC"][0].price == 49_980.0
+    assert sim._open_orders["BTC"][0].size == pytest.approx(0.8, rel=1e-9)
+
+
+def test_gross_leverage_cap_with_held_positions() -> None:
+    """Fix #4: raw_targets scaled to headroom = max(0, max_leverage - held_gross)."""
+    class _TwoStepHeldStrat:
+        version = "test_held"
+        name = "Held"
+        description = "Test held gross cap"
+        source_path = "strategy/tests/test_simulator.py"
+        live_since_utc = "2026-12-23T00:00:00Z"
+
+        def __init__(self) -> None:
+            self.step_n = 0
+
+        def decide(self, state: State) -> StrategyDecision:
+            self.step_n += 1
+            if self.step_n == 1:
+                # Establish 75% gross across BTC, ETH, SOL (25% each)
+                return StrategyDecision(intents={
+                    "BTC": AssetIntent(target_position=5.0),       # $250k = 25%
+                    "ETH": AssetIntent(target_position=250_000.0 / 3_000.0),
+                    "SOL": AssetIntent(target_position=250_000.0 / 150.0),
+                })
+            # Tick 2: keep BTC/ETH/SOL untouched, request 25% each in XRP and HYPE (50% new > 25% headroom)
+            return StrategyDecision(intents={
+                "BTC": AssetIntent(keep_existing=True),
+                "ETH": AssetIntent(keep_existing=True),
+                "SOL": AssetIntent(keep_existing=True),
+                "XRP": AssetIntent(target_position=250_000.0 / 1.0),
+                "HYPE": AssetIntent(target_position=250_000.0 / 20.0),
+            })
+
+    markets = _all_markets()
+    sim = Simulator(_TwoStepHeldStrat(), risk=RiskConfig(max_asset_weight=0.25, max_leverage=1.0))
+    t0 = 1_766_500_860
+    sim.step(t0, {}, markets)
+    r2 = sim.step(t0 + 60, {}, markets)
+    # Total gross exposure must NOT exceed max_leverage (1.0)
+    assert r2.mark.gross_exposure <= 1.0005
+
+
+def test_hl_tick_size_rounding_and_validation() -> None:
+    """Fix #5: Hyperliquid perp tick rounding (5 sig figs, 6 - szDecimals) and conservative side rounding."""
+    from strategy.simulator import round_hl_price
+
+    # BTC (szDecimals=5 -> max_dec=1; at $50k, 5 sig figs -> $1 tick)
+    assert round_hl_price(50_000.7, 5, side="BUY") == 50_000.0
+    assert round_hl_price(50_000.1, 5, side="SELL") == 50_001.0
+    # ETH (szDecimals=4 -> max_dec=2; at $3k, 5 sig figs -> $0.1 tick)
+    assert round_hl_price(3_000.19, 4, side="BUY") == pytest.approx(3_000.1)
+    assert round_hl_price(3_000.11, 4, side="SELL") == pytest.approx(3_000.2)
+    # SOL (szDecimals=2 -> max_dec=4; at $150, 5 sig figs -> $0.01 tick)
+    assert round_hl_price(150.129, 2, side="BUY") == pytest.approx(150.12)
+    assert round_hl_price(150.121, 2, side="SELL") == pytest.approx(150.13)
+    # XRP (szDecimals=0 -> max_dec=6; at $2.15, 5 sig figs -> $0.0001 tick)
+    assert round_hl_price(2.15439, 0, side="BUY") == pytest.approx(2.1543)
+    assert round_hl_price(2.15431, 0, side="SELL") == pytest.approx(2.1544)
+    # HYPE (szDecimals=2 -> max_dec=4; at $25, 5 sig figs -> $0.001 tick)
+    assert round_hl_price(25.1239, 2, side="BUY") == pytest.approx(25.123)
+    assert round_hl_price(25.1231, 2, side="SELL") == pytest.approx(25.124)
+
+    # Sub-tick order inside a $1-wide BTC spread (bid=50000, ask=50001) cannot rest at 50000.5
+    m_tight = MarketState(
+        asset="BTC",
+        hl_symbol="BTC",
+        tradable=True,
+        bid=50_000.0,
+        ask=50_001.0,
+        mid=50_000.5,
+        oracle_px=50_000.5,
+        spread_bps=0.2,
+        funding_rate=0.0,
+        next_funding_ts=1_766_504_400,
+        open_interest=10_000.0,
+    )
+    strat = _PassiveQuoteStrategy(
+        orders=(
+            LimitOrder(side="BUY", price=50_000.7, size=1.0),   # floors to 50000.0 (< ask 50001) -> valid
+            LimitOrder(side="SELL", price=50_000.3, size=1.0),  # ceils to 50001.0 (> bid 50000) -> valid
+        )
+    )
+    sim = Simulator(strat, risk=RiskConfig())
+    sim.step(1_766_500_860, {}, {"BTC": m_tight})
+    assert {(o.side, o.price) for o in sim._open_orders["BTC"]} == {("BUY", 50_000.0), ("SELL", 50_001.0)}
+
+
+def test_taker_l2_book_walk_and_touch_fallback() -> None:
+    """Fix #6: Taker orders walk top-20 L2 asks/bids for realistic VWAP execution."""
+    class _Buy3BTC:
+        version = "test_l2"
+        name = "L2"
+        description = "Buy 3 BTC"
+        source_path = "strategy/tests/test_simulator.py"
+        live_since_utc = "2026-12-23T00:00:00Z"
+
+        def decide(self, state: State) -> StrategyDecision:
+            return StrategyDecision(intents={"BTC": AssetIntent(target_position=3.0)})
+
+    m_with_l2 = MarketState(
+        asset="BTC",
+        hl_symbol="BTC",
+        tradable=True,
+        bid=49_999.0,
+        ask=50_001.0,
+        mid=50_000.0,
+        oracle_px=50_000.0,
+        spread_bps=0.4,
+        funding_rate=0.0,
+        next_funding_ts=1_766_504_400,
+        open_interest=10_000.0,
+        bids=((49_999.0, 2.0), (49_990.0, 5.0)),
+        asks=((50_001.0, 1.0), (50_010.0, 1.0), (50_030.0, 2.0)),
+    )
+    sim = Simulator(_Buy3BTC(), risk=RiskConfig())
+    res = sim.step(1_766_500_860, {}, {"BTC": m_with_l2})
+    assert len(res.fills) == 1
+    expected_vwap = (1.0 * 50_001.0 + 1.0 * 50_010.0 + 1.0 * 50_030.0) / 3.0
+    assert res.fills[0].price == pytest.approx(expected_vwap, rel=1e-9)
+    assert res.fills[0].price > m_with_l2.ask  # real market impact above L1 touch
+
+
+def test_funding_uses_pre_rollover_rate_no_lookahead() -> None:
+    """Fix #7: Hour-rollover funding settles at prior tick's pre-rollover rate."""
+    class _Hold1BTC:
+        version = "test_fund"
+        name = "Fund"
+        description = "Hold 1 BTC"
+        source_path = "strategy/tests/test_simulator.py"
+        live_since_utc = "2026-12-23T00:00:00Z"
+
+        def decide(self, state: State) -> StrategyDecision:
+            if abs(state.portfolio.positions["BTC"].qty) < 0.5:
+                return StrategyDecision(intents={"BTC": AssetIntent(target_position=1.0)})
+            return StrategyDecision(intents={"BTC": AssetIntent(keep_existing=True)})
+
+    sim = Simulator(_Hold1BTC(), risk=RiskConfig())
+    # Tick at HH:59:00 with pre-rollover funding_rate = +0.0001 (1 bps)
+    t_pre = 1_766_501_940  # 1766501940 % 3600 == 3540 (59m)
+    assert t_pre % 3600 == 3540
+    m_pre = _all_markets({"BTC": 50_000.0}, funding_rate=0.0001)
+    sim.step(t_pre, {}, m_pre)
+    assert len(sim.funding_events) == 0
+
+    # Tick at (HH+1):00:00 with NEW post-rollover funding_rate = -0.0005 (-5 bps)
+    t_roll = t_pre + 60
+    assert t_roll % 3600 == 0
+    m_post = _all_markets({"BTC": 50_000.0}, funding_rate=-0.0005)
+    r_roll = sim.step(t_roll, {}, m_post)
+    assert len(r_roll.funding_events) == 1
+    ev = r_roll.funding_events[0]
+    # Must settle using pre-rollover +0.0001, NOT post-rollover -0.0005!
+    assert ev.rate == pytest.approx(0.0001, rel=1e-9)
+    assert ev.payment == pytest.approx(-1.0 * 50_000.0 * 0.0001, rel=1e-9)

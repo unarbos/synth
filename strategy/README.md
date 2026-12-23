@@ -6,65 +6,60 @@ This package defines the canonical input/output interface, honest 1-minute Hyper
 
 ## Why This Exists
 
-SN50's ensemble forecasts now produce strong volatility and tail-distribution signals across both crypto and equity/commodity perpetuals, while our baseline hourly taker strategy (`v0_baseline`) only trades 1h directional drift on 5 crypto assets and pays ~4.5 bps taker fees on every rebalance.
+SN50's ensemble forecasts produce volatility and tail-distribution signals across both crypto and equity/commodity perpetuals, while our baseline hourly taker strategy (`v0_baseline`) only trades 1h directional drift on 5 crypto assets and pays 4.5 bps taker fees on every rebalance.
 
-By locking down one simple, expressive `State -> StrategyDecision` contract and running every strategy version forward out-of-sample on the same 1-minute simulator, miners and contributors can propose and compare new versions (`v1`, `v2`, ...) transparently on `synth.arbos.life/strategy/`.
+By locking down one simple, expressive `State -> StrategyDecision` contract and running every strategy version forward out-of-sample on the same 1-minute simulator, miners and contributors can propose and compare new versions (`v1`, `v2`, ...) transparently on `synth.arbos.life`.
 
-## 13-Asset Hyperliquid Universe
+## 13-Asset Hyperliquid Universe & Tier-0 Fee Schedule
 
-Every tick includes all 13 SN50 assets mapped to their live Hyperliquid perpetual contracts (5 crypto perps on the main dex, 8 equity/index/commodity perps on Hyperliquid's HIP-3 `xyz` dex):
+Every tick includes all 13 SN50 assets mapped to their live Hyperliquid perpetual contracts (5 crypto perps on the main dex, 8 equity/index/commodity perps on Hyperliquid's HIP-3 `xyz` dex).
 
-| SN50 Asset | Hyperliquid Symbol | Dex | SN50 Horizons |
-| --- | --- | --- | --- |
-| `BTC` | `BTC` | main | 1h, 24h |
-| `ETH` | `ETH` | main | 1h, 24h |
-| `SOL` | `SOL` | main | 1h, 24h |
-| `XRP` | `XRP` | main | 1h, 24h |
-| `HYPE` | `HYPE` | main | 1h, 24h |
-| `NVDAX` | `xyz:NVDA` | `xyz` | 24h |
-| `AAPLX` | `xyz:AAPL` | `xyz` | 24h |
-| `TSLAX` | `xyz:TSLA` | `xyz` | 24h |
-| `GOOGLX` | `xyz:GOOGL` | `xyz` | 24h |
-| `SPCX` | `xyz:SPCX` | `xyz` | 24h |
-| `SP500` | `xyz:SP500` | `xyz` | 24h |
-| `XAU` | `xyz:GOLD` | `xyz` | 24h |
-| `WTIOIL` | `xyz:CL` | `xyz` | 24h |
+Hyperliquid Tier 0 **charges** both taker and maker fees (positive = cost paid; Tier 0 does not earn maker rebates):
 
-Each asset's `MarketState` exposes `tradable`, `bid`, `ask`, `mid`, `spread_bps`, `funding_rate`, `open_interest`, and recent `1m` bars so strategies can trade all 13 or filter automatically (e.g. skipping wide off-hours equity spreads).
+| SN50 Asset | Hyperliquid Symbol | Dex | `szDecimals` | Tier-0 Taker Fee | Tier-0 Maker Fee | SN50 Horizons |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `BTC` | `BTC` | main | 5 | 4.5 bps | +1.5 bps | 1h, 24h |
+| `ETH` | `ETH` | main | 4 | 4.5 bps | +1.5 bps | 1h, 24h |
+| `SOL` | `SOL` | main | 2 | 4.5 bps | +1.5 bps | 1h, 24h |
+| `XRP` | `XRP` | main | 0 | 4.5 bps | +1.5 bps | 1h, 24h |
+| `HYPE` | `HYPE` | main | 2 | 4.5 bps | +1.5 bps | 1h, 24h |
+| `NVDAX` | `xyz:NVDA` | `xyz` (growthMode) | 3 | 0.9 bps | +0.3 bps | 24h |
+| `AAPLX` | `xyz:AAPL` | `xyz` (growthMode) | 3 | 0.9 bps | +0.3 bps | 24h |
+| `TSLAX` | `xyz:TSLA` | `xyz` (growthMode) | 3 | 0.9 bps | +0.3 bps | 24h |
+| `GOOGLX` | `xyz:GOOGL` | `xyz` (growthMode) | 3 | 0.9 bps | +0.3 bps | 24h |
+| `SPCX` | `xyz:SPCX` | `xyz` (growthMode) | 3 | 0.9 bps | +0.3 bps | 24h |
+| `SP500` | `xyz:SP500` | `xyz` (growthMode) | 3 | 0.9 bps | +0.3 bps | 24h |
+| `WTIOIL` | `xyz:CL` | `xyz` (growthMode) | 3 | 0.9 bps | +0.3 bps | 24h |
+| `XAU` | `xyz:GOLD` | `xyz` (standard) | 4 | 9.0 bps | +3.0 bps | 24h |
+
+Each asset's `MarketState` exposes `tradable`, `bid`, `ask`, `mid`, `oracle_px`, `spread_bps`, `funding_rate`, `open_interest`, `recent_bars`, and top-20 L2 depth (`bids`, `asks`).
+
+## Honest Simulator Execution Rules
+
+1. **Per-asset Tier-0 fees:** Every fill pays `HL_FEE_SCHEDULE[asset]` (positive taker fee or positive maker fee).
+2. **Taker execution (`target_position`):** Walks top-20 `l2Book` levels (`asks` for buys, `bids` for sells) to compute volume-weighted execution price with real market impact (with a conservative 5 bps overflow penalty if size exceeds top-20 depth). When L2 depth is unavailable (e.g., historical backtest before live L2 recording), falls back to L1 touch and documents this in backtest metadata.
+3. **Hyperliquid tick rounding & strict post-only limits (`limit_orders`):** Up to 2 resting quotes per side per asset. Prices are rounded conservatively away from the spread (BUY floor, SELL ceiling) to valid Hyperliquid perp ticks: at most 5 significant figures and at most `6 - szDecimals` decimal places (integer prices always allowed). Any rounded quote crossing the spread (`buy >= ask` or `sell <= bid`) is rejected on placement.
+4. **Passive fill volume cap & resting remainders:** Resting orders fill on a subsequent `1m` bar **only if price strictly trades through** (`bar.low < bid` or `bar.high > ask`). Total passive fills per asset per bar per side are capped at `10%` of `bar.volume` (`passive_volume_cap_frac = 0.10`), shared across all same-side resting orders on that asset. Partial or zero-fill remainders stay resting instead of being dropped.
+5. **Hourly funding (no lookahead):** Accrues at UTC hour boundaries using the **pre-rollover** `funding_rate` from the prior tick (`payment = -qty * oracle_px * prev_funding_rate`), never the post-rollover rate.
+6. **Hard risk caps:** Per-asset cap (`max_asset_weight = 25%`) and portfolio gross leverage cap (`max_leverage = 1.0x`) account for held positions first: new targets are scaled to fit within `max(0, max_leverage - held_gross)`.
 
 ## Canonical Interface
 
-Every strategy implements `Strategy.decide(state: State) -> StrategyDecision`, called every `1m` tick. Slower strategies (like `v0_baseline`) simply return `keep_existing=True` between their rebalance intervals.
+Every strategy implements `Strategy.decide(state: State) -> StrategyDecision`, called every `1m` tick. Slower strategies (like `v0_baseline`) return `keep_existing=True` between rebalance intervals.
 
 ### Inputs (`State`)
 - **`signals[asset]` (`AssetSignal`):** Aggregated SN50 ensemble distributions for `1h` and `24h` (`mean_ret`, `vol`, `p_up`, `skew`, quantiles `p05..p95`, `left_tail_prob`, `right_tail_prob`, `dispersion`, `house_vol`) plus previous snapshots (`prev_h1`, `prev_h24`). **Never** contains per-miner UIDs, hotkeys, or raw paths.
-- **`markets[asset]` (`MarketState`):** `bid`, `ask`, `mid`, `oracle_px`, `spread_bps`, `funding_rate`, `next_funding_ts`, `open_interest`, and recent `1m` OHLCV `recent_bars`.
-- **`portfolio` (`PortfolioState`):** `equity`, `cash`, per-asset `positions` (`qty`, `avg_entry`, `unrealized_pnl`, `notional`), resting `open_orders`, `gross_exposure`, `net_exposure`.
-- **`risk` (`RiskConfig`):** `start_equity` ($1,000,000), `max_leverage` (1.0x), `max_asset_weight` (25%), `taker_fee` (4.5 bps), `maker_rebate` (-1.5 bps), `min_trade_usd` ($100), `max_limit_orders_per_side` (2).
-
-### Outputs (`StrategyDecision`)
-Cancel-and-replace `AssetIntent` per asset supporting two execution modes on the same engine:
-1. **Taker rebalance (`target_position`):** Immediate fill at touch (`ask` for buy, `bid` for sell) paying `taker_fee` (0.045%).
-2. **Passive post-only limits (`limit_orders`):** Up to 2 resting quotes per side per asset. Strictly post-only (crossing quotes are rejected). Resting orders fill on a subsequent `1m` bar **only if price strictly trades through** the limit price (`bar.low < bid` or `bar.high > ask`) — conservative by design so we never assume optimistic queue priority — and earn the maker rebate (-0.015%).
-
-Hourly Hyperliquid funding accrues at every UTC hour boundary: `payment = -qty * oracle_px * funding_rate`.
+- **`markets[asset]` (`MarketState`):** `bid`, `ask`, `mid`, `oracle_px`, `spread_bps`, `funding_rate`, `next_funding_ts`, `open_interest`, `recent_bars`, and top-20 `bids`/`asks`.
+- **`portfolio` (`PortfolioState`):** `equity`, `cash`, per-asset `positions`, resting `open_orders`, `gross_exposure`, `net_exposure`.
+- **`risk` (`RiskConfig`):** `start_equity` ($1,000,000), `max_leverage` (1.0x), `max_asset_weight` (25%), `taker_fee` (4.5 bps fallback), `maker_fee` (+1.5 bps fallback), `use_asset_fee_schedule` (True), `passive_volume_cap_frac` (0.10), `min_trade_usd` ($100), `max_limit_orders_per_side` (2).
 
 ## Versioning & Immutability
 
 - Every strategy version is an **immutable** module under `strategy/strategies/`, registered in `strategy/registry.py`.
-- **`v0_baseline`** (`strategy/strategies/v0_baseline.py`): exact reproduction of our current live hourly ensemble taker strategy.
-- Once a version goes live, it is **never edited in place**. Improvements ship as a new version (`v1_...`, `v2_...`) so every equity curve on `synth.arbos.life/strategy/` is strictly forward out-of-sample.
+- Once a version goes live, it is **never edited in place**. Improvements ship as a new version (`v3_...`, etc.) so every equity curve on `synth.arbos.life` is strictly forward out-of-sample.
 
 ## Running Tests Locally
 
 ```bash
-pytest strategy/tests -v
+PYTHONPATH=. pytest strategy/tests -v
 ```
-
-## Contributing `v1`
-
-Open a PR or share a proposal in Discord `#50 synth`:
-1. Copy `strategy/strategies/v0_baseline.py` to a new file `strategy/strategies/v1_<short_name>.py`.
-2. Implement `decide(state: State) -> StrategyDecision` using only the canonical `State` inputs (no external network calls or lookahead).
-3. Add unit tests under `strategy/tests/` verifying deterministic execution and risk-cap behavior.
-4. Register the new version in `strategy/registry.py`.

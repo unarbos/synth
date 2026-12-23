@@ -3,25 +3,40 @@
 PAPER ONLY. No keys, no wallets, no order endpoints.
 
 Honest execution model:
-  - Taker intents fill immediately at touch (ask for BUY, bid for SELL) and pay
-    risk.taker_fee (default 0.045%).
-  - Passive limit orders are strictly post-only: a BUY with price >= ask or SELL
-    with price <= bid is rejected on placement.
+  - Per-asset Hyperliquid Tier-0 fee schedule (both taker and maker fees are
+    positive costs paid; Tier 0 does NOT earn maker rebates):
+      * Main-dex crypto (BTC, ETH, SOL, XRP, HYPE): 4.5 bps taker / +1.5 bps maker
+      * HIP-3 xyz growthMode (NVDAX..WTIOIL): 0.9 bps taker / +0.3 bps maker
+      * HIP-3 xyz non-growthMode (XAU / xyz:GOLD): 9.0 bps taker / +3.0 bps maker
+  - Taker intents walk the top-20 L2 orderbook (asks for BUY, bids for SELL) to
+    compute volume-weighted execution price with real market impact, falling
+    back cleanly to L1 touch when L2 depth is unavailable.
+  - Passive limit orders are rounded conservatively to valid Hyperliquid perp
+    ticks (max 5 significant figures, max 6 - szDecimals decimal places) and
+    are strictly post-only: a BUY with rounded price >= ask or SELL with
+    rounded price <= bid is rejected on placement.
   - Resting passive limit orders fill on a subsequent 1m bar ONLY when price
     strictly trades through the limit price (bar.low < bid or bar.high > ask),
-    avoiding optimistic queue-priority assumptions, and earn risk.maker_rebate.
-  - Hyperliquid hourly funding accrues on every UTC hour boundary:
-    payment = -qty * oracle_px * funding_rate (longs pay positive rates).
-  - Hard risk caps (max_asset_weight, max_leverage) are enforced by the simulator.
+    capped at risk.passive_volume_cap_frac (default 10%) of bar.volume shared
+    across all same-side resting orders on that asset, and pay the Tier-0 maker
+    fee. Partial/unfilled remainders stay resting instead of being dropped.
+  - Hyperliquid hourly funding accrues on every UTC hour boundary using the
+    pre-rollover settled funding rate from the prior tick (no lookahead):
+    payment = -qty * oracle_px * prev_funding_rate.
+  - Hard risk caps (max_asset_weight, max_leverage) are enforced across both
+    targeted and held positions.
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN
 from typing import Literal
 
 from .types import (
     ASSET_UNIVERSE,
+    HL_FEE_SCHEDULE,
+    HL_SZ_DECIMALS,
     AssetIntent,
     AssetSignal,
     Candle,
@@ -36,6 +51,47 @@ from .types import (
     StrategyDecision,
 )
 
+# Conservative extra penalty (5 bps) if a taker order overflows top-20 L2 depth
+_L2_OVERFLOW_PENALTY = 0.0005
+
+
+def round_hl_price(
+    price: float,
+    sz_decimals: int,
+    side: Literal["BUY", "SELL"] | None = None,
+) -> float:
+    """Round a price to a valid Hyperliquid perpetual tick.
+
+    Hyperliquid perp tick rules:
+      - At most 5 significant figures (integer prices are always allowed).
+      - At most (6 - szDecimals) decimal places.
+      - When side is given, round conservatively away from the spread:
+        BUY rounds down (floor), SELL rounds up (ceiling).
+    """
+    if not math.isfinite(price) or price <= 0.0:
+        return 0.0
+
+    max_dec = max(0, 6 - int(sz_decimals))
+    if price >= 100_000.0:
+        # Integer prices are always valid regardless of significant figures
+        dec_places = 0
+    else:
+        exp = math.floor(math.log10(price))
+        sig_dec = 4 - exp
+        dec_places = min(max_dec, max(0, sig_dec))
+
+    step = Decimal(10) ** (-dec_places)
+    if side == "BUY":
+        rounding = ROUND_FLOOR
+    elif side == "SELL":
+        rounding = ROUND_CEILING
+    else:
+        rounding = ROUND_HALF_EVEN
+
+    d_px = Decimal(str(price))
+    ticks = (d_px / step).to_integral_value(rounding=rounding)
+    return float(ticks * step)
+
 
 @dataclass
 class Fill:
@@ -47,7 +103,7 @@ class Fill:
     price: float
     mid: float
     notional: float
-    fee: float        # positive = cost paid; negative = maker rebate earned
+    fee: float        # positive = cost paid
     slip_bps: float
     reason: str = ""
 
@@ -70,7 +126,7 @@ class Mark:
     gross_exposure: float
     net_exposure: float
     gross_pnl: float  # price PnL before fees and funding
-    fees: float       # cumulative net fees (taker fees + maker rebates)
+    fees: float       # cumulative net fees (taker fees + maker fees)
     funding: float    # cumulative net funding
     turnover: float
     n_trades: int
@@ -119,9 +175,17 @@ class Simulator:
 
         self._ledger: dict[str, _AssetLedger] = {a: _AssetLedger() for a in assets}
         self._open_orders: dict[str, list[OpenOrder]] = {a: [] for a in assets}
+        self._prev_funding_rate: dict[str, float] = {}
         self.marks: list[Mark] = []
         self.fills: list[Fill] = []
         self.funding_events: list[FundingEvent] = []
+
+    def fee_rate_for(self, asset: str, liquidity: Literal["taker", "maker"]) -> float:
+        """Return the applicable Hyperliquid fee rate (positive = cost paid)."""
+        if self.risk.use_asset_fee_schedule and asset in HL_FEE_SCHEDULE:
+            taker_r, maker_r = HL_FEE_SCHEDULE[asset]
+            return taker_r if liquidity == "taker" else maker_r
+        return self.risk.taker_fee if liquidity == "taker" else self.risk.maker_fee
 
     def _mid(self, asset: str, markets: dict[str, MarketState]) -> float:
         m = markets.get(asset)
@@ -162,6 +226,44 @@ class Simulator:
             net_exposure=net_notional / denom,
         )
 
+    def _taker_exec_price(
+        self,
+        side: Literal["BUY", "SELL"],
+        qty: float,
+        market: MarketState,
+    ) -> float:
+        """Compute volume-weighted taker execution price by walking L2 book depth.
+
+        Falls back to L1 touch (ask for BUY, bid for SELL) when L2 levels are absent.
+        """
+        levels = market.asks if side == "BUY" else market.bids
+        if not levels or qty <= 0.0:
+            return market.ask if side == "BUY" else market.bid
+
+        rem = qty
+        cost = 0.0
+        last_px = market.ask if side == "BUY" else market.bid
+        for px, sz in levels:
+            if px <= 0.0 or sz <= 0.0:
+                continue
+            last_px = px
+            take = min(rem, sz)
+            cost += take * px
+            rem -= take
+            if rem <= 1e-12:
+                break
+
+        if rem > 1e-12:
+            # Order exceeded top-20 depth: price overflow conservatively past worst level
+            overflow_px = (
+                last_px * (1.0 + _L2_OVERFLOW_PENALTY)
+                if side == "BUY"
+                else last_px * (1.0 - _L2_OVERFLOW_PENALTY)
+            )
+            cost += rem * overflow_px
+
+        return cost / qty
+
     def _apply_fill(
         self,
         ts: int,
@@ -176,7 +278,7 @@ class Simulator:
         side: Literal["BUY", "SELL"] = "BUY" if dq > 0 else "SELL"
         qty_abs = abs(dq)
         notional = qty_abs * price
-        fee_rate = self.risk.taker_fee if liquidity == "taker" else self.risk.maker_rebate
+        fee_rate = self.fee_rate_for(asset, liquidity)
         fee = notional * fee_rate
 
         old_qty = led.qty
@@ -281,9 +383,19 @@ class Simulator:
         markets: dict[str, MarketState],
         bars: dict[str, Candle] | None,
     ) -> list[Fill]:
+        """Process resting passive limit orders against completed 1m bars.
+
+        - Strict trade-through rule (bar.low < buy.price or bar.high > sell.price).
+        - Total passive fills per asset per bar per side are capped at
+          risk.passive_volume_cap_frac * bar.volume (shared across all same-side
+          resting orders on that asset).
+        - Unfilled remainders (including when fill_size == 0) stay resting.
+        """
         tick_fills: list[Fill] = []
         if not bars:
             return tick_fills
+
+        vol_cap_frac = max(0.0, float(self.risk.passive_volume_cap_frac))
 
         for asset in self.assets:
             resting = self._open_orders.get(asset)
@@ -292,67 +404,103 @@ class Simulator:
             if not resting or bar is None or m is None or not m.tradable:
                 continue
 
+            vol_budget = max(0.0, float(bar.volume)) * vol_cap_frac
+            side_vol_remaining: dict[str, float] = {
+                "BUY": vol_budget,
+                "SELL": vol_budget,
+            }
+
             remaining: list[OpenOrder] = []
             for order in resting:
                 # Strict trade-through rule: conservative passive fill assumption
-                filled = (
+                traded_through = (
                     (order.side == "BUY" and bar.low < order.price)
                     or (order.side == "SELL" and bar.high > order.price)
                 )
-                if not filled:
+                if not traded_through:
                     remaining.append(order)
                     continue
 
-                fill_size = self._cap_passive_fill_qty(asset, order.side, order.size, markets)
-                if fill_size <= 1e-12:
-                    continue
-                dq = fill_size if order.side == "BUY" else -fill_size
-                f = self._apply_fill(
-                    ts=ts,
-                    asset=asset,
-                    dq=dq,
-                    price=order.price,
-                    mid=m.mid,
-                    liquidity="maker",
-                    reason="passive limit fill",
-                )
-                tick_fills.append(f)
+                vol_allowed = min(order.size, side_vol_remaining[order.side])
+                if vol_allowed > 1e-12:
+                    fill_size = self._cap_passive_fill_qty(asset, order.side, vol_allowed, markets)
+                else:
+                    fill_size = 0.0
+
+                if fill_size > 1e-12:
+                    side_vol_remaining[order.side] = max(
+                        0.0, side_vol_remaining[order.side] - fill_size
+                    )
+                    dq = fill_size if order.side == "BUY" else -fill_size
+                    f = self._apply_fill(
+                        ts=ts,
+                        asset=asset,
+                        dq=dq,
+                        price=order.price,
+                        mid=m.mid,
+                        liquidity="maker",
+                        reason="passive limit fill",
+                    )
+                    tick_fills.append(f)
+
+                # Never drop partial or zero-fill remainders: keep unfilled size resting
+                unfilled = order.size - fill_size
+                if unfilled > 1e-12:
+                    remaining.append(
+                        OpenOrder(
+                            asset=order.asset,
+                            side=order.side,
+                            price=order.price,
+                            size=unfilled,
+                            placed_ts=order.placed_ts,
+                        )
+                    )
+
             self._open_orders[asset] = remaining
         return tick_fills
 
     def _process_funding(self, ts: int, markets: dict[str, MarketState]) -> list[FundingEvent]:
+        """Accrue hourly funding at UTC hour boundaries using the pre-rollover rate."""
         events: list[FundingEvent] = []
         cur_hour = ts // 3600
-        if self.last_funding_hour is None:
-            # Accrue on exact top-of-hour only if positions exist, otherwise initialize
-            self.last_funding_hour = cur_hour
-            if ts % 3600 != 0:
-                return events
-        elif cur_hour <= self.last_funding_hour:
-            return events
-        else:
-            self.last_funding_hour = cur_hour
+        should_settle = False
 
-        for asset, led in self._ledger.items():
-            if abs(led.qty) < 1e-12:
-                continue
-            m = markets.get(asset)
-            if m is None or m.oracle_px <= 0:
-                continue
-            payment = -led.qty * m.oracle_px * m.funding_rate
-            led.funding += payment
-            self.cash += payment
-            self.funding += payment
-            ev = FundingEvent(
-                ts=ts,
-                asset=asset,
-                rate=m.funding_rate,
-                qty=led.qty,
-                oracle_px=m.oracle_px,
-                payment=payment,
-            )
-            self.funding_events.append(ev)
-            events.append(ev)
+        if self.last_funding_hour is None:
+            self.last_funding_hour = cur_hour
+            if ts % 3600 == 0:
+                should_settle = True
+        elif cur_hour > self.last_funding_hour:
+            self.last_funding_hour = cur_hour
+            should_settle = True
+
+        if should_settle:
+            for asset, led in self._ledger.items():
+                if abs(led.qty) < 1e-12:
+                    continue
+                m = markets.get(asset)
+                if m is None or m.oracle_px <= 0:
+                    continue
+                # Use the pre-rollover funding rate from the prior tick (no lookahead)
+                rate = self._prev_funding_rate.get(asset, m.funding_rate)
+                payment = -led.qty * m.oracle_px * rate
+                led.funding += payment
+                self.cash += payment
+                self.funding += payment
+                ev = FundingEvent(
+                    ts=ts,
+                    asset=asset,
+                    rate=rate,
+                    qty=led.qty,
+                    oracle_px=m.oracle_px,
+                    payment=payment,
+                )
+                self.funding_events.append(ev)
+                events.append(ev)
+
+        # Record current tick's funding rates for the next hour rollover
+        for asset, m in markets.items():
+            self._prev_funding_rate[asset] = float(m.funding_rate)
+
         return events
 
     def _enforce_target_caps(
@@ -361,11 +509,14 @@ class Simulator:
         markets: dict[str, MarketState],
         eq: float,
     ) -> dict[str, float]:
-        """Apply per-asset weight cap and portfolio gross leverage cap to target positions."""
+        """Apply per-asset weight cap and portfolio gross leverage cap to target positions.
+
+        Held positions not in raw_targets consume leverage headroom first; raw_targets
+        are scaled to fit within max(0, max_leverage - held_gross).
+        """
         if eq <= 0:
             return {a: 0.0 for a in raw_targets}
 
-        # Combine requested targets with held positions for untouched assets
         weights: dict[str, float] = {}
         for a in self.assets:
             m = markets.get(a)
@@ -380,9 +531,11 @@ class Simulator:
             else:
                 weights[a] = 0.0
 
-        gross = sum(abs(v) for v in weights.values())
-        if gross > self.risk.max_leverage and gross > 0:
-            scale = self.risk.max_leverage / gross
+        held_gross = sum(abs(v) for a, v in weights.items() if a not in raw_targets)
+        target_gross = sum(abs(weights[a]) for a in raw_targets)
+        headroom = max(0.0, self.risk.max_leverage - held_gross)
+        if target_gross > headroom and target_gross > 0:
+            scale = headroom / target_gross
             for a in raw_targets:
                 weights[a] *= scale
 
@@ -402,35 +555,42 @@ class Simulator:
         orders: tuple[LimitOrder, ...],
         market: MarketState,
     ) -> list[OpenOrder]:
-        """Validate post-only passive limit orders (reject crossing quotes, enforce side cap)."""
+        """Validate post-only passive limit orders with HL tick rounding."""
         if not market.tradable or market.bid <= 0 or market.ask <= 0:
             return []
+        sz_dec = HL_SZ_DECIMALS.get(asset, 3)
         buys = 0
         sells = 0
         accepted: list[OpenOrder] = []
         for o in orders:
             if o.size <= 0 or o.price <= 0 or not math.isfinite(o.price) or not math.isfinite(o.size):
                 continue
+            if o.side not in ("BUY", "SELL"):
+                continue
+
+            rounded_px = round_hl_price(float(o.price), sz_dec, side=o.side)
+            if rounded_px <= 0.0:
+                continue
+
             if o.side == "BUY":
                 if buys >= self.risk.max_limit_orders_per_side:
                     continue
-                if o.price >= market.ask:
+                if rounded_px >= market.ask:
                     # Strictly post-only: reject orders that would cross the spread
                     continue
                 buys += 1
-            elif o.side == "SELL":
+            else:
                 if sells >= self.risk.max_limit_orders_per_side:
                     continue
-                if o.price <= market.bid:
+                if rounded_px <= market.bid:
                     continue
                 sells += 1
-            else:
-                continue
+
             accepted.append(
                 OpenOrder(
                     asset=asset,
                     side=o.side,
-                    price=float(o.price),
+                    price=rounded_px,
                     size=float(o.size),
                     placed_ts=ts,
                 )
@@ -450,7 +610,7 @@ class Simulator:
         # 1. Process resting passive limit fills against the just-completed 1m bar
         tick_fills.extend(self._process_passive_fills(ts, markets, completed_bars))
 
-        # 2. Accrue hourly Hyperliquid funding on UTC hour boundaries
+        # 2. Accrue hourly Hyperliquid funding on UTC hour boundaries (pre-rollover rate)
         tick_funding = self._process_funding(ts, markets)
 
         # 3. Build canonical State and invoke strategy.decide(state)
@@ -495,7 +655,8 @@ class Simulator:
                 dq = tgt_qty - cur_qty
                 flatten = abs(tgt_qty) < 1e-12 and abs(cur_qty) > 1e-12
                 if abs(dq) >= 1e-12 and (flatten or abs(dq) * m.mid >= self.risk.min_trade_usd):
-                    px = m.ask if dq > 0 else m.bid
+                    side: Literal["BUY", "SELL"] = "BUY" if dq > 0 else "SELL"
+                    px = self._taker_exec_price(side, abs(dq), m)
                     f = self._apply_fill(
                         ts=ts,
                         asset=asset,

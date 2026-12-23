@@ -7,12 +7,22 @@ from .registry import (
     github_source_url,
     list_versions,
 )
-from .simulator import Fill, FundingEvent, Mark, Simulator, TickResult, compute_metrics
+from .simulator import (
+    Fill,
+    FundingEvent,
+    Mark,
+    Simulator,
+    TickResult,
+    compute_metrics,
+    round_hl_price,
+)
 from .types import (
     ASSET_UNIVERSE,
     ASSETS_1H,
     ASSETS_24H,
+    HL_FEE_SCHEDULE,
     HL_SYMBOLS,
+    HL_SZ_DECIMALS,
     QUANTILE_KEYS,
     QUANTILE_PROBS,
     AssetIntent,
@@ -35,6 +45,8 @@ __all__ = [
     "ASSETS_1H",
     "ASSETS_24H",
     "HL_SYMBOLS",
+    "HL_FEE_SCHEDULE",
+    "HL_SZ_DECIMALS",
     "QUANTILE_KEYS",
     "QUANTILE_PROBS",
     "GITHUB_REPO_URL",
@@ -58,6 +70,7 @@ __all__ = [
     "Simulator",
     "TickResult",
     "compute_metrics",
+    "round_hl_price",
     "list_versions",
     "build_strategy",
     "build_all_strategies",

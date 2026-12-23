@@ -7,7 +7,7 @@ Writes exclusively to its own SQLite database (default /var/lib/sn50-strategy/st
 completely separate from the legacy /var/lib/sn50-paper/paper.sqlite DB.
 
 Usage:
-  python3 -m strategy.runner [--db PATH] [--export-json PATH] [--once]
+  python3 -m strategy.runner [--db PATH] [--once]
 """
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ import json
 import math
 import os
 import sqlite3
-import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -26,7 +25,7 @@ from typing import Any
 import numpy as np
 
 from .registry import build_all_strategies, github_source_url
-from .simulator import Fill, FundingEvent, Mark, Simulator, compute_metrics
+from .simulator import Fill, FundingEvent, Mark, Simulator
 from .types import (
     ASSET_UNIVERSE,
     ASSETS_1H,
@@ -47,6 +46,7 @@ DEFAULT_SPOOL_24H = os.environ.get("SN50_SPOOL_24H", "/srv/sn50/spool/24h")
 DEFAULT_BX_LATEST = os.environ.get("SN50_BX_LATEST", "/srv/sn50/bx/data/latest.json")
 DEFAULT_DB = os.environ.get("SN50_STRATEGY_DB", "/var/lib/sn50-strategy/strategy.sqlite")
 RV_MIN = 360  # 6h of 1m log returns for house sigma
+L2_MAX_LEVELS = 20
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS strategy_meta (
@@ -88,6 +88,19 @@ CREATE TABLE IF NOT EXISTS open_orders (
     price REAL NOT NULL,
     size REAL NOT NULL,
     placed_ts INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prev_funding_rates (
+    version TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    rate REAL NOT NULL,
+    PRIMARY KEY (version, asset)
+);
+CREATE TABLE IF NOT EXISTS l2_snapshots (
+    ts INTEGER NOT NULL,
+    asset TEXT NOT NULL,
+    bids_json TEXT NOT NULL,
+    asks_json TEXT NOT NULL,
+    PRIMARY KEY (ts, asset)
 );
 CREATE TABLE IF NOT EXISTS marks (
     ts INTEGER NOT NULL,
@@ -141,6 +154,11 @@ class HyperliquidPublicFeed:
 
         self._session = requests.Session()
         self._timeout = timeout
+        # Carry forward last valid top-20 L2 book per asset on transient fetch gaps
+        self._last_books: dict[
+            str,
+            tuple[tuple[tuple[float, float], ...], tuple[tuple[float, float], ...]],
+        ] = {}
 
     def post_info(self, payload: dict[str, Any]) -> Any:
         for attempt in range(3):
@@ -166,12 +184,27 @@ class HyperliquidPublicFeed:
                 by_coin[u["name"]] = c
         return by_coin
 
-    def fetch_l2_touch(self, coin: str) -> tuple[float, float] | None:
+    def fetch_l2_book(
+        self, coin: str, max_levels: int = L2_MAX_LEVELS
+    ) -> tuple[tuple[tuple[float, float], ...], tuple[tuple[float, float], ...]] | None:
+        """Fetch top-N L2 bids (desc) and asks (asc) from Hyperliquid /info l2Book."""
         book = self.post_info({"type": "l2Book", "coin": coin})
         levels = book.get("levels") if isinstance(book, dict) else None
         if not levels or not levels[0] or not levels[1]:
             return None
-        return float(levels[0][0]["px"]), float(levels[1][0]["px"])
+        bids = tuple(
+            (float(lvl["px"]), float(lvl["sz"]))
+            for lvl in levels[0][:max_levels]
+            if float(lvl.get("px", 0.0)) > 0 and float(lvl.get("sz", 0.0)) > 0
+        )
+        asks = tuple(
+            (float(lvl["px"]), float(lvl["sz"]))
+            for lvl in levels[1][:max_levels]
+            if float(lvl.get("px", 0.0)) > 0 and float(lvl.get("sz", 0.0)) > 0
+        )
+        if not bids or not asks:
+            return None
+        return bids, asks
 
     def fetch_recent_candles(self, coin: str, start_ts: int, end_ts: int) -> tuple[Candle, ...]:
         rows = self.post_info({
@@ -201,7 +234,7 @@ class HyperliquidPublicFeed:
         return tuple(candles)
 
     def fetch_markets(self, now_ts: int, lookback_minutes: int = 30) -> tuple[dict[str, MarketState], dict[str, Candle]]:
-        """Fetch live MarketState and latest completed 1m Candle for all 13 SN50 assets."""
+        """Fetch live MarketState (with top-20 L2 book) and latest completed 1m Candle."""
         ctxs = self.fetch_meta_and_ctxs()
         next_funding_ts = ((now_ts // 3600) + 1) * 3600
         markets: dict[str, MarketState] = {}
@@ -224,27 +257,38 @@ class HyperliquidPublicFeed:
                     next_funding_ts=next_funding_ts,
                     open_interest=0.0,
                     recent_bars=(),
+                    bids=(),
+                    asks=(),
                 )
                 continue
 
             try:
-                touch = self.fetch_l2_touch(coin)
+                book = self.fetch_l2_book(coin)
                 bars = self.fetch_recent_candles(coin, now_ts - lookback_minutes * 60, now_ts)
             except Exception as exc:
                 log(f"WARN market fetch failed for {asset} ({coin}): {exc}")
-                touch = None
+                book = None
                 bars = ()
+
+            if book is not None:
+                self._last_books[asset] = book
+            else:
+                book = self._last_books.get(asset)
 
             oracle_px = float(ctx.get("oraclePx") or ctx.get("markPx") or 0.0)
             funding_rate = float(ctx.get("funding") or 0.0)
             open_interest = float(ctx.get("openInterest") or 0.0)
 
-            if touch is not None and touch[0] > 0 and touch[1] > 0:
-                bid, ask = touch
+            if book is not None:
+                bids, asks = book
+                bid = bids[0][0]
+                ask = asks[0][0]
                 mid = 0.5 * (bid + ask)
                 spread_bps = ((ask - bid) / mid * 1e4) if mid > 0 else 0.0
                 tradable = True
             else:
+                bids = ()
+                asks = ()
                 bid = ask = mid = oracle_px
                 spread_bps = 0.0
                 tradable = False
@@ -262,6 +306,8 @@ class HyperliquidPublicFeed:
                 next_funding_ts=next_funding_ts,
                 open_interest=open_interest,
                 recent_bars=bars,
+                bids=bids,
+                asks=asks,
             )
             # Latest completed 1m bar (strictly before current tick minute)
             cur_min_ts = (now_ts // 60) * 60
@@ -544,9 +590,30 @@ def load_or_init_simulators(
                     sim._open_orders[asset].append(
                         OpenOrder(asset=asset, side=side, price=price, size=size, placed_ts=placed_ts)
                     )
+            for asset, rate in conn.execute(
+                "SELECT asset, rate FROM prev_funding_rates WHERE version=?",
+                (ver,),
+            ):
+                sim._prev_funding_rate[asset] = float(rate)
         sims[ver] = sim
     conn.commit()
     return sims
+
+
+def persist_l2_snapshots(
+    conn: sqlite3.Connection,
+    ts: int,
+    markets: dict[str, MarketState],
+) -> None:
+    """Persist each minute's top-20 L2 book snapshots for future realistic backtests."""
+    for asset, m in markets.items():
+        if m.bids and m.asks:
+            conn.execute(
+                """INSERT OR REPLACE INTO l2_snapshots (ts, asset, bids_json, asks_json)
+                   VALUES (?,?,?,?)""",
+                (ts, asset, json.dumps(m.bids, separators=(",", ":")), json.dumps(m.asks, separators=(",", ":"))),
+            )
+    conn.commit()
 
 
 def persist_tick(
@@ -589,6 +656,11 @@ def persist_tick(
                 "INSERT INTO open_orders (version, asset, side, price, size, placed_ts) VALUES (?,?,?,?,?,?)",
                 (version, asset, o.side, o.price, o.size, o.placed_ts),
             )
+    for asset, rate in sim._prev_funding_rate.items():
+        conn.execute(
+            "INSERT OR REPLACE INTO prev_funding_rates (version, asset, rate) VALUES (?,?,?)",
+            (version, asset, float(rate)),
+        )
     conn.execute(
         """INSERT OR REPLACE INTO marks
            (ts, version, equity, cash, gross_exposure, net_exposure, gross_pnl, fees, funding, turnover, n_trades)
@@ -647,6 +719,7 @@ def run_once(
     ts = int(now_ts if now_ts is not None else time.time())
     aligned_ts = (ts // 60) * 60
     markets, completed_bars = market_feed.fetch_markets(aligned_ts)
+    persist_l2_snapshots(conn, aligned_ts, markets)
     signals = signal_feed.fetch_signals(aligned_ts)
 
     for ver, sim in sims.items():
