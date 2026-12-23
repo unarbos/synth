@@ -172,11 +172,11 @@ def _load_legacy_v0(legacy_db_path: str) -> dict[str, Any] | None:
 
 def build_payload(db_path: str, legacy_paper_db: str | None = None) -> dict[str, Any]:
     versions = _load_from_strategy_db(db_path)
-    seen = {v["version"] for v in versions}
-
-    if "v0_baseline" not in seen and legacy_paper_db:
-        legacy_v0 = _load_legacy_v0(legacy_paper_db)
-        if legacy_v0 is not None:
+    legacy_v0 = _load_legacy_v0(legacy_paper_db) if legacy_paper_db else None
+    if legacy_v0 is not None:
+        v0_runner = next((v for v in versions if v["version"] == "v0_baseline"), None)
+        if v0_runner is None or legacy_v0["metrics"]["n_hours"] > v0_runner["metrics"]["n_hours"]:
+            versions = [v for v in versions if v["version"] != "v0_baseline"]
             versions.insert(0, legacy_v0)
 
     last_ts = max((v["series"]["last_t"] for v in versions), default=0)
