@@ -18,6 +18,7 @@ import json
 import math
 import os
 import sqlite3
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -30,6 +31,7 @@ from .signal_select import (
     DEFAULT_EM_WEIGHTS_CSV,
     DEFAULT_EM_WEIGHTS_DIR,
     MAX_AGE_S,
+    STRIDE_S,
     META_COLUMNS,
     PotWeightStore,
     SignalMeta,
@@ -62,6 +64,7 @@ DEFAULT_BX_DB = os.environ.get("SN50_BX_DB", "/srv/sn50/bx/data/bx.sqlite")
 DEFAULT_DB = os.environ.get("SN50_STRATEGY_DB", "/var/lib/sn50-strategy/strategy.sqlite")
 RV_MIN = 360  # 6h of 1m log returns for house sigma
 L2_MAX_LEVELS = 20
+SIGNAL_LOADER_POLL_S = 2.0  # background spool loader poll interval
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS strategy_meta (
@@ -473,6 +476,95 @@ def aggregate_ensemble(
     )
 
 
+_WS = b" \t\r\n"
+_SIM_OUT_KEY = b'"simulation_output"'
+_NUM_CHARS = frozenset(b"-+0123456789.eE")
+
+
+def terminal_prices_fast(raw: bytes) -> list[tuple[float, float]] | None:
+    """(first, last) price of every path in simulation_output[2:], parsed from the raw JSON bytes.
+
+    Only the terminal log return log(last / first) of each path is needed, so this skips
+    building the full Python object tree (json.loads of a 24h body is ~3 MB of floats and
+    dominates round loading). Returns None whenever the layout is not exactly
+    [start, increment, [numbers...], ...] with equal-length paths, so the caller can fall
+    back to json.loads and keep the original acceptance rules.
+    """
+    k = raw.find(_SIM_OUT_KEY)
+    if k < 0 or raw.find(_SIM_OUT_KEY, k + 1) >= 0:
+        return None
+    i = k + len(_SIM_OUT_KEY)
+    n = len(raw)
+    while i < n and raw[i] in _WS:
+        i += 1
+    if i >= n or raw[i] != 0x3A:  # ':'
+        return None
+    i += 1
+    while i < n and raw[i] in _WS:
+        i += 1
+    if i >= n or raw[i] != 0x5B:  # '['
+        return None
+    i += 1
+    # skip the two scalar header elements (start timestamp, increment)
+    for _ in range(2):
+        c = raw.find(b",", i)
+        if c < 0:
+            return None
+        if b"[" in raw[i:c] or b"]" in raw[i:c]:
+            return None
+        i = c + 1
+    out: list[tuple[float, float]] = []
+    n_points = -1
+    pos = i
+    try:
+        while True:
+            while pos < n and raw[pos] in b" \t\r\n,":
+                pos += 1
+            if pos >= n:
+                return None
+            ch = raw[pos]
+            if ch == 0x5D:  # closing bracket of simulation_output
+                rest = raw[pos + 1:].strip()
+                return out if rest in (b"}", b"") or rest.startswith(b",") else None
+            if ch != 0x5B:
+                return None
+            close = raw.find(b"]", pos)
+            if close < 0:
+                return None
+            parts = raw[pos + 1:close].split(b",")
+            if b"[" in raw[pos + 1:close]:
+                return None
+            cnt = len(parts)
+            if n_points < 0:
+                n_points = cnt
+            elif cnt != n_points:
+                return None
+            first = parts[0].strip()
+            last = parts[-1].strip()
+            if not first or not last or not _NUM_CHARS.issuperset(first) or not _NUM_CHARS.issuperset(last):
+                return None
+            out.append((float(first), float(last)))
+            pos = close + 1
+    except ValueError:
+        return None
+
+
+def terminal_log_returns(raw: bytes) -> np.ndarray:
+    """Per-path terminal log returns of a submission body (fast scan, json.loads fallback)."""
+    fl = terminal_prices_fast(raw)
+    if fl is not None:
+        if not fl:
+            return np.empty(0)
+        arr = np.asarray(fl, dtype=np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.log(arr[:, 1] / arr[:, 0])
+    body = json.loads(raw)
+    paths = np.asarray(body["simulation_output"][2:], dtype=np.float64)
+    if paths.ndim != 2 or paths.shape[0] < 1:
+        return np.empty(0)
+    return np.log(paths[:, -1] / paths[:, 0])
+
+
 class SpoolSignalFeed:
     """Read-only loader for SN50 1h and 24h ensemble distributions from validator spool."""
 
@@ -506,33 +598,51 @@ class SpoolSignalFeed:
         self.bx_db = bx_db
         self.last_meta: list[SignalMeta] = []
         self._sigma_cache: dict[tuple[str, int, str], float | None] = {}
+        # Background loading (live runner only): the tick never decodes spool files.
+        self._async_signals = False
+        self._subs_lock = threading.Lock()
+        self._loader_thread: threading.Thread | None = None
+        self._file_cache: dict[tuple[str, int, str], dict[str, Any]] = {}
+        self._published_files: dict[tuple[str, int, str], set[str]] = {}
+        self._subs_used: dict[tuple[str, int, str], int] = {}
+        self._unloaded_seen: set[tuple[str, int, str]] = set()
+        self._last_decision_ts = 0
 
-    def _round_subs(self, spool_dir: str, round_ts: int, asset: str) -> list[tuple[int, str, np.ndarray]]:
-        out: list[tuple[int, str, np.ndarray]] = []
-        pattern = f"{spool_dir}/{round_ts}/{asset}/*.meta.json"
-        for mp in glob.glob(pattern):
+    def _decode_submission(self, mp: str) -> tuple[int, str, np.ndarray] | None:
+        """One spool submission -> (uid, hotkey, finite terminal log returns), or None if invalid."""
+        with open(mp) as f:
+            meta = json.load(f)
+        if (
+            meta.get("source") != "mainnet"
+            or meta.get("format_validation") != "CORRECT"
+            or int(meta.get("uid", 999)) >= 256
+        ):
+            return None
+        body_path = mp[:-10] + ".body.zst"
+        with open(body_path, "rb") as bf:
+            raw = self._dctx.decompress(bf.read(), max_output_size=64 << 20)
+        log_r = terminal_log_returns(raw)
+        if len(log_r) < 100:
+            return None
+        log_r = log_r[np.isfinite(log_r)]
+        if len(log_r) >= 100:
+            return (int(meta["uid"]), str(meta["hotkey"]), log_r)
+        return None
+
+    def _round_files(self, spool_dir: str, round_ts: int, asset: str) -> dict[str, tuple[int, int]]:
+        """Submission meta files of (round, asset) -> (size, mtime_ns), to detect new/rewritten files."""
+        out: dict[str, tuple[int, int]] = {}
+        for mp in glob.glob(f"{spool_dir}/{round_ts}/{asset}/*.meta.json"):
             try:
-                with open(mp) as f:
-                    meta = json.load(f)
-                if (
-                    meta.get("source") != "mainnet"
-                    or meta.get("format_validation") != "CORRECT"
-                    or int(meta.get("uid", 999)) >= 256
-                ):
-                    continue
-                body_path = mp[:-10] + ".body.zst"
-                with open(body_path, "rb") as bf:
-                    raw = self._dctx.decompress(bf.read(), max_output_size=64 << 20)
-                body = json.loads(raw)
-                paths = np.asarray(body["simulation_output"][2:], dtype=np.float64)
-                if paths.ndim != 2 or paths.shape[0] < 100:
-                    continue
-                log_r = np.log(paths[:, -1] / paths[:, 0])
-                log_r = log_r[np.isfinite(log_r)]
-                if len(log_r) >= 100:
-                    out.append((int(meta["uid"]), str(meta["hotkey"]), log_r))
-            except Exception:
+                st = os.stat(mp)
+            except OSError:
                 continue
+            out[mp] = (st.st_size, st.st_mtime_ns)
+        return out
+
+    def _assemble(self, files: dict[str, tuple[int, int]], decoded: dict[str, Any]) -> list[tuple[int, str, np.ndarray]]:
+        # glob order and first-hotkey-wins dedupe, exactly as the original single-pass loader
+        out = [decoded[mp][1] for mp in files if mp in decoded and decoded[mp][1] is not None]
         seen: set[str] = set()
         uniq: list[tuple[int, str, np.ndarray]] = []
         for row in out:
@@ -541,13 +651,133 @@ class SpoolSignalFeed:
                 uniq.append(row)
         return uniq
 
+    def _round_subs(self, spool_dir: str, round_ts: int, asset: str) -> list[tuple[int, str, np.ndarray]]:
+        files = self._round_files(spool_dir, round_ts, asset)
+        decoded: dict[str, Any] = {}
+        for mp in files:
+            try:
+                decoded[mp] = (files[mp], self._decode_submission(mp))
+            except Exception:
+                continue
+        return self._assemble(files, decoded)
+
     def _subs_cached(self, horizon: str, spool_dir: str, rt: int, asset: str) -> list[tuple[int, str, np.ndarray]]:
         key = (horizon, rt, asset)
+        if getattr(self, "_async_signals", False):
+            # Live decision path: never decode here. Only rounds fully loaded by the
+            # background loader are visible; anything else counts as "not loaded yet".
+            with self._subs_lock:
+                if key in self._subs_cache:
+                    self._subs_used[key] = self._last_decision_ts
+                    return self._subs_cache[key]
+            self._unloaded_seen.add(key)
+            return []
         if key not in self._subs_cache:
             self._subs_cache[key] = self._round_subs(spool_dir, rt, asset)
             if len(self._subs_cache) > 4096:
                 self._subs_cache.clear()
         return self._subs_cache[key]
+
+    # ------------------------------------------------------------ background loading
+    def start_background_loader(self) -> None:
+        """Switch the decision path to non-blocking lookups and start the loader thread."""
+        if self._loader_thread is not None:
+            return
+        self._async_signals = True
+        self._loader_thread = threading.Thread(target=self._loader_loop, name="sn50-signal-loader", daemon=True)
+        self._loader_thread.start()
+
+    def _loader_loop(self) -> None:
+        while True:
+            try:
+                t0 = time.perf_counter()
+                n = self.loader_pass(time.time())
+                if n:
+                    log(f"signal loader: loaded {n} round/asset entries in {time.perf_counter() - t0:.1f}s")
+            except Exception:
+                log("WARN signal loader pass failed:\n" + traceback.format_exc())
+            time.sleep(SIGNAL_LOADER_POLL_S)
+
+    def _loader_targets(self, now: float) -> list[tuple[str, str, int, str]]:
+        """(horizon, spool_dir, round_ts, asset) the next decisions can need, newest first.
+
+        Includes eligible rounds already complete (<= now) within the max age, the previous
+        distinct eligible rounds (vol_jump gate, any age), and the next eligible round of each
+        asset, whose files are written before its start and can be decoded ahead of time.
+        """
+        now_i = int(now)
+        out: list[tuple[str, str, int, str]] = []
+        held_back: dict[str, list[tuple[str, str, int, str]]] = {}
+        for horizon, spool_dir, assets in (
+            ("1h", self.spool_1h, ASSETS_1H),
+            ("24h", self.spool_24h, ASSETS_24H),
+        ):
+            for asset in assets:
+                rts: list[int] = []
+                for rt in rounds_within_max_age(horizon, asset, now_i):
+                    rts.append(rt)
+                anchor = rts[-1] if rts else now_i
+                older = [rt for rt in eligible_rounds_desc(horizon, asset, anchor - 60, 3) if rt not in rts]
+                if older:
+                    # the immediately previous eligible round is the usual vol_jump reference
+                    rts.append(older[0])
+                    held_back.setdefault(horizon, []).extend((horizon, spool_dir, rt, asset) for rt in older[1:])
+                future = [rt for rt in eligible_rounds_desc(horizon, asset, now_i + STRIDE_S[horizon] + 600, 8)
+                          if rt > now_i]
+                if future and min(future) not in rts:
+                    rts.append(min(future))
+                for rt in rts:
+                    out.append((horizon, spool_dir, rt, asset))
+            # older fallback rounds last: only needed when newer eligible rounds are missing
+            out.extend(held_back.get(horizon, []))
+        return out
+
+    def loader_pass(self, now: float) -> int:
+        """Decode new submission files of needed rounds; publish complete rounds to the tick cache.
+
+        A round is published once it has started (now >= round_ts: submissions closed and all
+        files written before round_ts), so the published set is exactly what a synchronous
+        load at decision time would read. Files decoded before the round start are reused.
+        Returns the number of newly published entries.
+        """
+        published = 0
+        targets = self._loader_targets(now)
+        keep = {(h, rt, a) for h, _, rt, a in targets}
+        for horizon, spool_dir, rt, asset in targets:
+            key = (horizon, rt, asset)
+            files = self._round_files(spool_dir, rt, asset)
+            state = self._file_cache.setdefault(key, {})
+            changed = False
+            for mp, sig in files.items():
+                prev = state.get(mp)
+                if prev is not None and prev[0] == sig:
+                    continue
+                try:
+                    state[mp] = (sig, self._decode_submission(mp))
+                except Exception:
+                    state.pop(mp, None)  # unreadable right now: retry next pass
+                    continue
+                changed = True
+            for mp in [m for m in state if m not in files]:
+                del state[mp]
+                changed = True
+            if now >= rt:
+                with self._subs_lock:
+                    if key not in self._subs_cache or changed or self._published_files.get(key) != set(files):
+                        self._subs_cache[key] = self._assemble(files, state)
+                        self._published_files[key] = set(files)
+                        if key not in self._subs_used:
+                            published += 1
+                        self._subs_used[key] = int(now)
+        # Evict rounds no longer needed (bounded memory), keeping anything a recent decision used.
+        with self._subs_lock:
+            for key in [k for k in self._subs_cache if k not in keep]:
+                del self._subs_cache[key]
+                self._published_files.pop(key, None)
+                self._subs_used.pop(key, None)
+        for key in [k for k in self._file_cache if k not in keep]:
+            del self._file_cache[key]
+        return published
 
     def _round_sigma(self, horizon: str, asset: str, rt: int) -> float | None:
         """sigma_1h of the round: BX rmeta (the sigma the BX binned counts use) when readable,
@@ -640,7 +870,11 @@ class SpoolSignalFeed:
         pot = pot_for(horizon, asset)
         cands = rounds_within_max_age(horizon, asset, decision_ts)
         chosen: int | None = None
+        warming = False  # a newer candidate round exists but the background loader has not finished it
         for rt in cands:
+            if getattr(self, "_async_signals", False) and (horizon, rt, asset) not in self._subs_cache:
+                warming = True
+                continue
             if self._subs_cached(horizon, spool_dir, rt, asset):
                 chosen = rt
                 break
@@ -648,6 +882,8 @@ class SpoolSignalFeed:
             vintage = self.weights.as_of(pot, decision_ts) if pot else None
             latest_any = eligible_rounds_desc(horizon, asset, decision_ts, 1)
             mode = "no_signal_stale" if latest_any else "no_signal"
+            if warming:
+                mode = "no_signal_warming"
             meta = SignalMeta(
                 ts=decision_ts, asset=asset, horizon=horizon, round_ts=None,
                 round_age_s=(int(decision_ts - latest_any[0]) if latest_any else None),
@@ -657,9 +893,15 @@ class SpoolSignalFeed:
             )
             return None, None, meta
         dist, meta = self._build_round(horizon, asset, chosen, decision_ts, house_anchor_ts)
+        if warming:
+            # Serving the last fully loaded round until the newer one is loaded (parity gap is
+            # recorded here; with the loader running ahead this does not happen in steady state).
+            meta.fallback_mode = f"{meta.fallback_mode}|warming_prev_round"
         # previous distinct eligible round with submissions (for the vol_jump gate), any age
         prev: EnsembleDistribution | None = None
         for rt in eligible_rounds_desc(horizon, asset, chosen - 60, 3):
+            if getattr(self, "_async_signals", False) and (horizon, rt, asset) not in self._subs_cache:
+                continue
             if self._subs_cached(horizon, spool_dir, rt, asset):
                 prev, _ = self._build_round(horizon, asset, rt, decision_ts, house_anchor_ts)
                 meta.prev_round_ts = rt
@@ -696,6 +938,7 @@ class SpoolSignalFeed:
         """Signals at decision time now_ts: latest complete BX-eligible round per horizon
         within the max age (24h 75 min, 1h 30 min), weighted by pot-specific mixture weights."""
         decision_ts = (int(now_ts) // 60) * 60
+        self._last_decision_ts = decision_ts
         hour_ts = (decision_ts // 3600) * 3600
         signals: dict[str, AssetSignal] = {}
         meta_rows: list[SignalMeta] = []
@@ -1172,6 +1415,9 @@ def main() -> None:
     refresh_meta_descriptions(conn)
     market_feed = HyperliquidPublicFeed()
     signal_feed = SpoolSignalFeed(args.spool_1h, args.spool_24h, args.bx_latest)
+    if not args.once:
+        # Decode spool rounds off the tick path so a round rollover never delays a minute.
+        signal_feed.start_background_loader()
 
     log(f"SN50 strategy runner started: versions={list(sims)} db={args.db}")
     if args.once:
