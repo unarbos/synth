@@ -100,10 +100,10 @@ def test_backtest_decision_funding_never_uses_next_hour_settled_rate(monkeypatch
     seen: list[tuple[int, float, float | None]] = []
     orig = Simulator.step
 
-    def spy(self, ts, signals, markets, completed_bars=None):
+    def spy(self, ts, signals, markets, completed_bars=None, activated_ts=None):
         m = markets["BTC"]
         seen.append((ts, m.funding_rate, m.settlement_funding_rate))
-        return orig(self, ts, signals, markets, completed_bars=completed_bars)
+        return orig(self, ts, signals, markets, completed_bars=completed_bars, activated_ts=activated_ts)
 
     monkeypatch.setattr(Simulator, "step", spy)
     run_backtest("v2_tail_gated_carry", tape)
@@ -122,8 +122,8 @@ def test_backtest_settlement_unchanged_by_decision_split() -> None:
     sim_events: list = []
     orig = Simulator.step
 
-    def spy(self, ts, signals, markets, completed_bars=None):
-        res = orig(self, ts, signals, markets, completed_bars=completed_bars)
+    def spy(self, ts, signals, markets, completed_bars=None, activated_ts=None):
+        res = orig(self, ts, signals, markets, completed_bars=completed_bars, activated_ts=activated_ts)
         sim_events.extend(res.funding_events)
         return res
 

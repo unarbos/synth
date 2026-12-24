@@ -741,6 +741,9 @@ def run_backtest(
 
     prev_mids: dict[str, float] = {}
     recent_bars: dict[str, list[Candle]] = {a: [] for a in tape.assets}
+    # Dedupe: each bar_ts is fed at most once per asset, even when several marks
+    # fall in the same minute (mark ts drift) or no new candle exists.
+    last_fed_bar_ts: dict[str, int] = {}
     last_funding_rate: dict[str, float] = {a: 0.0 for a in tape.assets}
     last_decision_rate: dict[str, float] = {a: 0.0 for a in tape.assets}
     settled_keys: dict[str, list[int]] = {
@@ -785,9 +788,13 @@ def run_backtest(
             # Real 1m HL OHLCV bar for the just-completed minute (aligned_ts - 60)
             bar_ts = aligned_ts - 60
             real_bar = tape.candles_by_asset.get(a, {}).get(bar_ts)
-            if real_bar is not None:
+            already_fed = a in last_fed_bar_ts and bar_ts <= last_fed_bar_ts[a]
+            if already_fed:
+                pass  # duplicate mark in the same minute: do not re-feed this candle
+            elif real_bar is not None:
                 bar = real_bar
                 completed_bars[a] = bar
+                last_fed_bar_ts[a] = bar_ts
                 buf = recent_bars[a]
                 buf.append(bar)
                 if len(buf) > 30:
@@ -804,6 +811,7 @@ def run_backtest(
                         volume=0.0,
                     )
                     completed_bars[a] = bar
+                    last_fed_bar_ts[a] = bar_ts
                     buf = recent_bars[a]
                     buf.append(bar)
                     if len(buf) > 30:
@@ -846,7 +854,9 @@ def run_backtest(
                 h24, prev_h24 = selector.select("24h", a, aligned_ts, hour_ts)
             signals[a] = AssetSignal(asset=a, h1=h1, prev_h1=prev_h1, h24=h24, prev_h24=prev_h24)
 
-        sim.step(aligned_ts, signals, markets, completed_bars=completed_bars)
+        # Real unfloored mark ts = activation/cancellation time of this decision's
+        # orders: an order decided at M:45 is first eligible on the (M+1):00 bar.
+        sim.step(aligned_ts, signals, markets, completed_bars=completed_bars, activated_ts=int(ts))
 
     metrics = compute_metrics(sim.marks, start_equity=risk.start_equity)
     if record_signal_meta is not None and selector is not None:
