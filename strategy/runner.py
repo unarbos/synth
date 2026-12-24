@@ -1017,6 +1017,17 @@ def apply_staged_book_reset(conn: sqlite3.Connection, db_path: str, now_ts: int)
             conn.execute(
                 f"CREATE TABLE IF NOT EXISTS {tbl}_archive AS SELECT *, '' AS archive_utc FROM {tbl} WHERE 0"
             )
+            # An archive created by an earlier reset predates later additive
+            # migrations (e.g. open_orders.activated_ts/cancelled_ts): add any
+            # missing live columns so the archive INSERT below succeeds.
+            arch_info = {r[1]: r[2] for r in conn.execute(f"PRAGMA table_info({tbl}_archive)")}
+            live_info = {r[1]: r[2] for r in conn.execute(f"PRAGMA table_info({tbl})")}
+            for col in cols:
+                if col not in arch_info:
+                    ctype = (live_info.get(col) or "").strip()
+                    conn.execute(
+                        f"ALTER TABLE {tbl}_archive ADD COLUMN {col}" + (f" {ctype}" if ctype else "")
+                    )
             conn.execute(
                 f"INSERT INTO {tbl}_archive ({col_list}, archive_utc) "
                 f"SELECT {col_list}, ? FROM {tbl} WHERE version=?",
