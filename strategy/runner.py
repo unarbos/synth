@@ -102,7 +102,25 @@ CREATE TABLE IF NOT EXISTS open_orders (
     side TEXT NOT NULL,
     price REAL NOT NULL,
     size REAL NOT NULL,
-    placed_ts INTEGER NOT NULL
+    placed_ts INTEGER NOT NULL,
+    activated_ts INTEGER,   -- real unfloored activation time (added by migration)
+    cancelled_ts INTEGER    -- real unfloored cancellation time (NULL while resting)
+);
+CREATE TABLE IF NOT EXISTS cancelled_orders (
+    version TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    side TEXT NOT NULL,
+    price REAL NOT NULL,
+    size REAL NOT NULL,
+    placed_ts INTEGER NOT NULL,
+    activated_ts INTEGER,
+    cancelled_ts INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bar_progress (
+    version TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    last_processed_bar_ts INTEGER NOT NULL,
+    PRIMARY KEY (version, asset)
 );
 CREATE TABLE IF NOT EXISTS prev_funding_rates (
     version TEXT NOT NULL,
@@ -269,12 +287,14 @@ class HyperliquidPublicFeed:
         candles.sort(key=lambda c: c.ts)
         return tuple(candles)
 
-    def fetch_markets(self, now_ts: int, lookback_minutes: int = 30) -> tuple[dict[str, MarketState], dict[str, Candle]]:
+    def fetch_markets(
+        self, now_ts: int, lookback_minutes: int = 30
+    ) -> tuple[dict[str, MarketState], dict[str, list[Candle]]]:
         """Fetch live MarketState (with top-20 L2 book) and latest completed 1m Candle."""
         ctxs = self.fetch_meta_and_ctxs()
         next_funding_ts = ((now_ts // 3600) + 1) * 3600
         markets: dict[str, MarketState] = {}
-        completed_bars: dict[str, Candle] = {}
+        finished_bars: dict[str, list[Candle]] = {}
 
         for asset in ASSET_UNIVERSE:
             _, coin = HL_SYMBOLS[asset]
@@ -345,13 +365,14 @@ class HyperliquidPublicFeed:
                 bids=bids,
                 asks=asks,
             )
-            # Latest completed 1m bar (strictly before current tick minute)
+            # Every completed 1m bar (strictly before current tick minute), chronological.
+            # The caller feeds those newer than the last processed bar, in order.
             cur_min_ts = (now_ts // 60) * 60
-            finished = [b for b in bars if b.ts < cur_min_ts]
+            finished = sorted((b for b in bars if b.ts < cur_min_ts), key=lambda b: b.ts)
             if finished:
-                completed_bars[asset] = finished[-1]
+                finished_bars[asset] = finished
 
-        return markets, completed_bars
+        return markets, finished_bars
 
 
 def house_sigma(px: dict[int, float], t_min: int) -> float | None:
@@ -699,11 +720,42 @@ class SpoolSignalFeed:
         return signals
 
 
+def migrate_fill_timing_schema(conn: sqlite3.Connection) -> list[str]:
+    """Safe additive migration for the fill-timing fix on an existing strategy DB.
+
+    - Adds open_orders.activated_ts / cancelled_ts if missing. Legacy resting orders
+      get activated_ts = placed_ts + 59, i.e. treated as activated late in their
+      placement minute, so they are first eligible on the following minute's bar
+      (conservative: never a look-back fill).
+    - Creates cancelled_orders and bar_progress if missing.
+    Never drops or rewrites existing data.
+    """
+    applied: list[str] = []
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(open_orders)")}
+    if "activated_ts" not in cols:
+        conn.execute("ALTER TABLE open_orders ADD COLUMN activated_ts INTEGER")
+        applied.append("open_orders.activated_ts")
+    if "cancelled_ts" not in cols:
+        conn.execute("ALTER TABLE open_orders ADD COLUMN cancelled_ts INTEGER")
+        applied.append("open_orders.cancelled_ts")
+    conn.execute(
+        "UPDATE open_orders SET activated_ts = placed_ts + 59 WHERE activated_ts IS NULL"
+    )
+    existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    for tbl in ("cancelled_orders", "bar_progress"):
+        if tbl not in existing:
+            applied.append(tbl)
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return applied
+
+
 def open_db(db_path: str) -> sqlite3.Connection:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=30)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    migrate_fill_timing_schema(conn)
     return conn
 
 
@@ -762,14 +814,28 @@ def load_or_init_simulators(
                     led.funding = funding
             from .types import OpenOrder
 
-            for asset, side, price, size, placed_ts in conn.execute(
-                "SELECT asset, side, price, size, placed_ts FROM open_orders WHERE version=?",
+            for asset, side, price, size, placed_ts, activated_ts, cancelled_ts in conn.execute(
+                "SELECT asset, side, price, size, placed_ts, activated_ts, cancelled_ts "
+                "FROM open_orders WHERE version=?",
                 (ver,),
             ):
                 if asset in sim._open_orders:
                     sim._open_orders[asset].append(
-                        OpenOrder(asset=asset, side=side, price=price, size=size, placed_ts=placed_ts)
+                        OpenOrder(
+                            asset=asset,
+                            side=side,
+                            price=price,
+                            size=size,
+                            placed_ts=placed_ts,
+                            activated_ts=int(activated_ts) if activated_ts is not None else int(placed_ts) + 59,
+                            cancelled_ts=int(cancelled_ts) if cancelled_ts is not None else None,
+                        )
                     )
+            for asset, last_bar in conn.execute(
+                "SELECT asset, last_processed_bar_ts FROM bar_progress WHERE version=?",
+                (ver,),
+            ):
+                sim.last_processed_bar_ts[asset] = int(last_bar)
             for asset, rate in conn.execute(
                 "SELECT asset, rate FROM prev_funding_rates WHERE version=?",
                 (ver,),
@@ -833,9 +899,24 @@ def persist_tick(
     for asset, orders in sim._open_orders.items():
         for o in orders:
             conn.execute(
-                "INSERT INTO open_orders (version, asset, side, price, size, placed_ts) VALUES (?,?,?,?,?,?)",
-                (version, asset, o.side, o.price, o.size, o.placed_ts),
+                "INSERT INTO open_orders (version, asset, side, price, size, placed_ts, activated_ts, cancelled_ts) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (version, asset, o.side, o.price, o.size, o.placed_ts, o.activated_ts, o.cancelled_ts),
             )
+    for o in sim.cancelled_orders:
+        if o.cancelled_ts is None:
+            continue
+        conn.execute(
+            "INSERT INTO cancelled_orders (version, asset, side, price, size, placed_ts, activated_ts, cancelled_ts) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (version, o.asset, o.side, o.price, o.size, o.placed_ts, o.activated_ts, o.cancelled_ts),
+        )
+    sim.cancelled_orders = []
+    for asset, last_bar in sim.last_processed_bar_ts.items():
+        conn.execute(
+            "INSERT OR REPLACE INTO bar_progress (version, asset, last_processed_bar_ts) VALUES (?,?,?)",
+            (version, asset, int(last_bar)),
+        )
     for asset, rate in sim._prev_funding_rate.items():
         conn.execute(
             "INSERT OR REPLACE INTO prev_funding_rates (version, asset, rate) VALUES (?,?,?)",
@@ -894,6 +975,8 @@ _BOOK_TABLES = (
     "book_state",
     "holdings",
     "open_orders",
+    "cancelled_orders",
+    "bar_progress",
     "prev_funding_rates",
     "marks",
     "fills",
@@ -1002,6 +1085,30 @@ def persist_decision_signal_meta(conn: sqlite3.Connection, rows: list[SignalMeta
     conn.commit()
 
 
+def select_new_bars(
+    finished_bars: dict[str, list[Candle]],
+    last_processed: dict[str, int],
+    aligned_ts: int,
+) -> dict[str, list[Candle]]:
+    """Finished bars newer than the last processed bar per asset, chronological.
+
+    If an asset has no recorded progress yet (first tick after the fill-timing
+    upgrade or a fresh book), only the newest finished bar (aligned_ts - 60) is
+    fed, matching the previous single-bar behaviour instead of replaying the
+    30-minute lookback window.
+    """
+    out: dict[str, list[Candle]] = {}
+    for asset, bars in finished_bars.items():
+        last = last_processed.get(asset)
+        if last is None:
+            new = [b for b in bars if b.ts == aligned_ts - 60]
+        else:
+            new = [b for b in bars if b.ts > int(last)]
+        if new:
+            out[asset] = sorted(new, key=lambda b: b.ts)
+    return out
+
+
 def run_once(
     conn: sqlite3.Connection,
     sims: dict[str, Simulator],
@@ -1011,7 +1118,7 @@ def run_once(
 ) -> None:
     ts = int(now_ts if now_ts is not None else time.time())
     aligned_ts = (ts // 60) * 60
-    markets, completed_bars = market_feed.fetch_markets(aligned_ts)
+    markets, finished_bars = market_feed.fetch_markets(aligned_ts)
     persist_l2_snapshots(conn, aligned_ts, markets)
     signal_feed.refresh_house_prices(market_feed, aligned_ts)
     signals = signal_feed.fetch_signals(aligned_ts)
@@ -1022,11 +1129,16 @@ def run_once(
         log("WARN decision_signal_meta persist failed:\n" + traceback.format_exc())
 
     for ver, sim in sims.items():
+        # Feed every finished bar newer than this book's last processed bar, in order
+        # (each candle consumed at most once). Orders are activated at the real,
+        # unfloored tick time ts (~:45 past the minute), not the floored aligned_ts.
+        new_bars = select_new_bars(finished_bars, sim.last_processed_bar_ts, aligned_ts)
         res = sim.step(
             ts=aligned_ts,
             signals=signals,
             markets=markets,
-            completed_bars=completed_bars,
+            completed_bars=new_bars,
+            activated_ts=ts,
         )
         persist_tick(conn, ver, sim, res.mark, res.fills, res.funding_events)
         if res.fills:
