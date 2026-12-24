@@ -153,12 +153,18 @@ class MarketState:
     mid: float
     oracle_px: float
     spread_bps: float
-    funding_rate: float   # hourly HL funding rate (longs pay positive rates)
+    funding_rate: float   # DECISION-TIME hourly HL funding quote (longs pay positive rates):
+                          # live runner = current predicted funding from metaAndAssetCtxs;
+                          # historical replay = last settled rate at or before the current hour.
     next_funding_ts: int  # next top-of-hour UTC unix seconds
     open_interest: float
     recent_bars: tuple[Candle, ...] = ()
     bids: tuple[tuple[float, float], ...] = ()  # top-20 L2 bids ((px, sz), ...) desc
     asks: tuple[tuple[float, float], ...] = ()  # top-20 L2 asks ((px, sz), ...) asc
+    # SETTLEMENT funding rate: the rate that will settle at next_funding_ts, as known at the
+    # prior tick. Used ONLY by Simulator._process_funding at the UTC hour rollover.
+    # None => fall back to funding_rate (live runner: predicted quote ~= settlement rate).
+    settlement_funding_rate: float | None = None
 
 
 @dataclass(frozen=True)

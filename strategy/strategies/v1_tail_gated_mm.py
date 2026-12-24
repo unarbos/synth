@@ -5,8 +5,8 @@ versioned strategy file (e.g. v2_*.py) and register it in strategy/registry.py.
 
 Hypothesis:
   v0_baseline pays 4.5 bps taker fees chasing noisy 1h directional drift.
-  Instead, post symmetric post-only passive quotes around mid to earn the
-  -1.5 bps Hyperliquid maker rebate plus spread capture, sizing half-spreads
+  Instead, post symmetric post-only passive quotes around mid to capture spread
+  (Hyperliquid Tier 0 charges a +1.5 bps maker fee), sizing half-spreads
   from SN50's ensemble volatility forecast, skewing quotes by inventory, and
   pausing risk-increasing quotes when predicted vol/tail risk spikes.
 
@@ -39,7 +39,7 @@ class V1TailGatedMMStrategy:
     name = "v1 Tail-Gated Passive MM"
     description = (
         "Vol-scaled post-only passive quoting with inventory skew and SN50 "
-        "vol/tail-risk pause gate. Zero taker churn; earns -1.5 bps maker rebate."
+        "vol/tail-risk pause gate. Zero taker churn; pays the Tier-0 +1.5 bps maker fee."
     )
     source_path = "strategy/strategies/v1_tail_gated_mm.py"
     live_since_utc = "2026-12-23T00:00:00Z"

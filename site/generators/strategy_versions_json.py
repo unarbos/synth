@@ -9,11 +9,13 @@ Usage:
     [--db /var/lib/sn50-strategy/strategy.sqlite] \
     [--legacy-paper-db /var/lib/sn50-paper/paper.sqlite] \
     [--backtests /srv/sn50/strategy-runner/backtests.json] \
-    [--out /var/www/sn50/paper/versions.json]
+    [--out /var/www/sn50/paper/versions.json] \
+    [--fills-dir /var/www/sn50/paper/fills]
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import os
@@ -189,7 +191,14 @@ def _load_backtests(backtests_path: str | None) -> list[dict[str, Any]]:
 
 
 def _stitch_backtest_and_live(bt: dict[str, Any], live: dict[str, Any]) -> dict[str, Any]:
-    """Stitch historical backtest series into live forward runner marks."""
+    """Stitch historical backtest series into live forward runner marks.
+
+    Live returns are rebased at the stitch point: the live growth applied after
+    last_bt_t is live_equity(t) / live_equity(stitch), where the stitch equity is
+    the live book's equity at the last live hour <= last_bt_t. If the live book
+    starts after last_bt_t (e.g. after a book reset), the stitch equity is the live
+    book's own start equity, so the live curve is chained from its new start.
+    """
     bt_s = bt["series"]
     lv_s = live["series"]
     bt_t: list[int] = list(bt_s["t"])
@@ -197,12 +206,21 @@ def _stitch_backtest_and_live(bt: dict[str, Any], live: dict[str, Any]) -> dict[
     last_bt_t = bt_t[-1] if bt_t else 0
     base_mult = 1.0 + (bt_r[-1] if bt_r else 0.0)
 
+    stitch_mult = 1.0  # live equity multiple vs live start at the stitch point
+    for t, r in zip(lv_s["t"], lv_s["r"]):
+        if t <= last_bt_t:
+            stitch_mult = 1.0 + r
+        else:
+            break
+    if stitch_mult <= 0:
+        stitch_mult = 1.0
+
     merged_t = list(bt_t)
     merged_r = list(bt_r)
     for t, r in zip(lv_s["t"], lv_s["r"]):
         if t > last_bt_t:
             merged_t.append(t)
-            merged_r.append(round(base_mult * (1.0 + r) - 1.0, 5))
+            merged_r.append(round(base_mult * (1.0 + r) / stitch_mult - 1.0, 5))
 
     base_name = str(live.get("name") or bt.get("name") or bt["version"]).replace(" (Backtest)", "")
     return {
@@ -220,10 +238,44 @@ def _stitch_backtest_and_live(bt: dict[str, Any], live: dict[str, Any]) -> dict[
     }
 
 
+FILL_COLUMNS = ("ts", "asset", "side", "liquidity", "qty", "price", "mid", "notional", "fee", "slip_bps")
+
+
+def export_fills(db_path: str, fills_dir: str) -> dict[str, str]:
+    """Write one CSV of paper fills per version; return {version: public relative URL}."""
+    if not db_path or not os.path.exists(db_path):
+        return {}
+    os.makedirs(fills_dir, exist_ok=True)
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=20)
+    links: dict[str, str] = {}
+    try:
+        versions = [r[0] for r in conn.execute("SELECT version FROM strategy_meta ORDER BY version")]
+        for ver in versions:
+            safe = "".join(ch for ch in ver if ch.isalnum() or ch in "_-")
+            if not safe:
+                continue
+            rows = conn.execute(
+                f"SELECT {', '.join(FILL_COLUMNS)} FROM fills WHERE version=? ORDER BY ts ASC, rowid ASC",
+                (ver,),
+            ).fetchall()
+            fd, tmp = tempfile.mkstemp(dir=fills_dir, prefix=f".{safe}.", suffix=".csv")
+            with os.fdopen(fd, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(FILL_COLUMNS)
+                w.writerows(rows)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, os.path.join(fills_dir, f"{safe}.csv"))
+            links[ver] = f"fills/{safe}.csv"
+        return links
+    finally:
+        conn.close()
+
+
 def build_payload(
     db_path: str,
     legacy_paper_db: str | None = None,
     backtests_path: str | None = None,
+    fills_links: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     runner_versions = _load_from_strategy_db(db_path)
     runner_by_ver = {v["version"]: v for v in runner_versions}
@@ -248,6 +300,12 @@ def build_payload(
         else:
             versions.append(bt)
 
+    if fills_links:
+        for v in versions:
+            link = fills_links.get(v["version"])
+            if link:
+                v["fills_url"] = link
+
     last_ts = max((v["series"]["last_t"] for v in versions), default=0)
     return {
         "schema": "synth-strategy-versions-1",
@@ -265,10 +323,17 @@ def main() -> None:
     ap.add_argument("--legacy-paper-db", default="/var/lib/sn50-paper/paper.sqlite")
     ap.add_argument("--backtests", default="/srv/sn50/strategy-runner/backtests.json")
     ap.add_argument("--out", default="/var/www/sn50/paper/versions.json")
+    ap.add_argument("--fills-dir", default=None, help="default: <out dir>/fills")
     args = ap.parse_args()
 
-    payload = build_payload(args.db, args.legacy_paper_db, args.backtests)
     out_dir = os.path.dirname(os.path.abspath(args.out))
+    fills_dir = args.fills_dir or os.path.join(out_dir, "fills")
+    try:
+        fills_links = export_fills(args.db, fills_dir)
+    except Exception as exc:  # never block the versions export on fills
+        print(f"fills export failed: {exc}")
+        fills_links = {}
+    payload = build_payload(args.db, args.legacy_paper_db, args.backtests, fills_links)
     os.makedirs(out_dir, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=out_dir, prefix=".versions.")
     with os.fdopen(fd, "w") as f:

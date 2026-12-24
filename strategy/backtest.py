@@ -292,8 +292,9 @@ def _distribution_stats_from_bx_counts(
     m3 = sum(p * (r - mu) ** 3 for p, r in zip(probs, sr))
     skew = (m3 / (vol ** 3)) if vol > 1e-12 else 0.0
 
-    left_tail = sum(p for p, r in zip(probs, sr) if r < -2.0 * vol)
-    right_tail = sum(p for p, r in zip(probs, sr) if r > 2.0 * vol)
+    # Tail mass is measured around the distribution MEAN (centered), matching runner aggregate_ensemble
+    left_tail = sum(p for p, r in zip(probs, sr) if (r - mu) < -2.0 * vol)
+    right_tail = sum(p for p, r in zip(probs, sr) if (r - mu) > 2.0 * vol)
 
     # Interpolate empirical quantiles on bin midpoints
     cdf: list[float] = []
@@ -557,6 +558,10 @@ def run_backtest(
     prev_mids: dict[str, float] = {}
     recent_bars: dict[str, list[Candle]] = {a: [] for a in tape.assets}
     last_funding_rate: dict[str, float] = {a: 0.0 for a in tape.assets}
+    last_decision_rate: dict[str, float] = {a: 0.0 for a in tape.assets}
+    settled_keys: dict[str, list[int]] = {
+        a: sorted(tape.funding_by_asset.get(a, {})) for a in tape.assets
+    }
 
     for ts in tape.timestamps:
         aligned_ts = (ts // 60) * 60
@@ -573,16 +578,25 @@ def run_backtest(
             if mid is None or mid <= 0:
                 continue
 
-            # Funding rate that will settle at next_hour_ts (HL stamps fundingHistory
-            # at the settlement hour boundary). When aligned_ts rolls over to
-            # next_hour_ts, Simulator._process_funding settles using the prior tick's
-            # funding_rate (no lookahead).
+            # SETTLEMENT rate: the rate that will settle at next_hour_ts (HL stamps
+            # fundingHistory at the settlement hour boundary). When aligned_ts rolls
+            # over to next_hour_ts, Simulator._process_funding settles using the prior
+            # tick's settlement_funding_rate (no lookahead).
             f_map = tape.funding_by_asset.get(a, {})
             if next_hour_ts in f_map:
                 last_funding_rate[a] = f_map[next_hour_ts]
             elif hour_ts in f_map:
                 last_funding_rate[a] = f_map[hour_ts]
-            f_rate = last_funding_rate[a]
+            settle_rate = last_funding_rate[a]
+
+            # DECISION-TIME rate: the last SETTLED rate at or before the current hour
+            # (never the upcoming next-hour settlement, which is future information).
+            # Mirrors the live runner, which sees only the current predicted quote.
+            keys = settled_keys.get(a, [])
+            k_idx = bisect.bisect_right(keys, hour_ts) - 1
+            if k_idx >= 0:
+                last_decision_rate[a] = f_map[keys[k_idx]]
+            f_rate = last_decision_rate[a]
 
             # Real 1m HL OHLCV bar for the just-completed minute (aligned_ts - 60)
             bar_ts = aligned_ts - 60
@@ -625,6 +639,7 @@ def run_backtest(
                 spread_bps=2.0 * tape.half_spread_bps,
                 funding_rate=f_rate,
                 next_funding_ts=next_hour_ts,
+                settlement_funding_rate=settle_rate,
                 open_interest=0.0,
                 recent_bars=tuple(recent_bars[a]),
                 bids=(),

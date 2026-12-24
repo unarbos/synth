@@ -39,7 +39,7 @@ class V2TailGatedCarryStrategy:
     name = "v2 Tail-Gated Funding Carry"
     description = (
         "Passive post-only Hyperliquid funding carry gated by SN50 predicted "
-        "volatility/tail risk and directional veto. Earns hourly funding + maker rebate."
+        "volatility/tail risk and directional veto. Earns hourly funding via post-only orders (pays the Tier-0 maker fee)."
     )
     source_path = "strategy/strategies/v2_tail_gated_carry.py"
     live_since_utc = "2026-12-23T00:00:00Z"

@@ -480,8 +480,14 @@ class Simulator:
                 m = markets.get(asset)
                 if m is None or m.oracle_px <= 0:
                     continue
-                # Use the pre-rollover funding rate from the prior tick (no lookahead)
-                rate = self._prev_funding_rate.get(asset, m.funding_rate)
+                # Use the pre-rollover SETTLEMENT funding rate from the prior tick (no lookahead).
+                # settlement_funding_rate is separate from the decision-time funding_rate quote.
+                fallback = (
+                    m.settlement_funding_rate
+                    if m.settlement_funding_rate is not None
+                    else m.funding_rate
+                )
+                rate = self._prev_funding_rate.get(asset, fallback)
                 payment = -led.qty * m.oracle_px * rate
                 led.funding += payment
                 self.cash += payment
@@ -497,9 +503,14 @@ class Simulator:
                 self.funding_events.append(ev)
                 events.append(ev)
 
-        # Record current tick's funding rates for the next hour rollover
+        # Record current tick's settlement funding rates for the next hour rollover
         for asset, m in markets.items():
-            self._prev_funding_rate[asset] = float(m.funding_rate)
+            settle = (
+                m.settlement_funding_rate
+                if m.settlement_funding_rate is not None
+                else m.funding_rate
+            )
+            self._prev_funding_rate[asset] = float(settle)
 
         return events
 

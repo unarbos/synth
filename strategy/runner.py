@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import glob
 import json
 import math
@@ -138,6 +139,12 @@ CREATE TABLE IF NOT EXISTS funding_events (
     qty REAL NOT NULL,
     oracle_px REAL NOT NULL,
     payment REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS decision_funding_quotes (
+    ts INTEGER NOT NULL,
+    asset TEXT NOT NULL,
+    predicted_funding REAL NOT NULL,
+    PRIMARY KEY (ts, asset)
 );
 """
 
@@ -318,6 +325,22 @@ class HyperliquidPublicFeed:
         return markets, completed_bars
 
 
+def house_sigma(px: dict[int, float], t_min: int) -> float | None:
+    """House 1h realized sigma, identical to the paper trader / backtest signals.house_vol.
+
+    px: {minute_index: close}. Uses 1-minute log returns over the prior RV_MIN minutes.
+    """
+    ms = [m for m in range(t_min - RV_MIN, t_min + 1) if px.get(m)]
+    r2, span = 0.0, 0
+    for m0, m1 in zip(ms[:-1], ms[1:]):
+        if m1 - m0 <= 15:
+            r2 += math.log(px[m1] / px[m0]) ** 2
+            span += m1 - m0
+    if span < RV_MIN // 2 or r2 <= 0:
+        return None
+    return math.sqrt(r2 * 60 / span)
+
+
 def _weighted_quantiles(values: np.ndarray, weights: np.ndarray, probs: tuple[float, ...]) -> dict[str, float]:
     order = np.argsort(values)
     v = values[order]
@@ -376,8 +399,9 @@ def aggregate_ensemble(
     centered = flat_sr - mu
     m3 = float((flat_w * (centered ** 3)).sum())
     skew = float(m3 / (vol ** 3)) if vol > 1e-12 else 0.0
-    left_tail = float(flat_w[flat_sr < -2.0 * vol].sum())
-    right_tail = float(flat_w[flat_sr > 2.0 * vol].sum())
+    # Tail mass around the mixture MEAN (centered), matching the documented definition
+    left_tail = float(flat_w[centered < -2.0 * vol].sum())
+    right_tail = float(flat_w[centered > 2.0 * vol].sum())
     quantiles = _weighted_quantiles(flat_sr, flat_w, QUANTILE_PROBS)
     house_p_up = (0.5 * math.erfc((house_vol / 2.0) / math.sqrt(2.0))) if (house_vol and house_vol > 0) else None
 
@@ -414,8 +438,15 @@ class SpoolSignalFeed:
         import zstandard
 
         self._dctx = zstandard.ZstdDecompressor()
+        # Track (current distinct round, previous distinct round) per asset/horizon so the
+        # previous round is held until a NEWER distinct round arrives (vol_jump gate).
+        self._cur_h1: dict[str, EnsembleDistribution] = {}
+        self._cur_h24: dict[str, EnsembleDistribution] = {}
         self._prev_h1: dict[str, EnsembleDistribution] = {}
         self._prev_h24: dict[str, EnsembleDistribution] = {}
+        # House realized-vol price history: asset -> {minute_index: close}
+        self._house_px: dict[str, dict[int, float]] = {}
+        self._house_px_minute: int | None = None
         self._cache: dict[tuple[str, int, str], EnsembleDistribution | None] = {}
 
     def _credit_weights(self) -> dict[int, float]:
@@ -468,18 +499,30 @@ class SpoolSignalFeed:
         target_ts: int,
         credit: dict[int, float],
         max_lookback_s: int = 300,
+        house_anchor_ts: int | None = None,
     ) -> EnsembleDistribution | None:
         base_ts = (target_ts // 60) * 60
         for back in range(0, max_lookback_s + 1, 60):
             rt = base_ts - back
             key = (horizon, rt, asset)
+            # house_vol exactly as the paper trader stores it (and backtest.py reads it):
+            # house_sigma(px_hist, T // 60) at the hourly signal anchor T. Recomputed on
+            # every call (also for cached rounds) so it tracks the hourly anchor.
+            anchor = house_anchor_ts if house_anchor_ts is not None else rt
             if key in self._cache:
-                if self._cache[key] is not None:
-                    return self._cache[key]
+                cached = self._cache[key]
+                if cached is not None:
+                    h_vol = house_sigma(self._house_px.get(asset, {}), anchor // 60)
+                    return dataclasses.replace(
+                        cached,
+                        house_vol=h_vol,
+                        house_p_up=(0.5 * math.erfc((h_vol / 2.0) / math.sqrt(2.0))) if (h_vol and h_vol > 0) else None,
+                    )
                 continue
             subs = self._round_subs(spool_dir, rt, asset)
             if subs:
-                dist = aggregate_ensemble(horizon, rt, subs, credit)
+                h_vol = house_sigma(self._house_px.get(asset, {}), anchor // 60)
+                dist = aggregate_ensemble(horizon, rt, subs, credit, house_vol=h_vol)
                 self._cache[key] = dist
                 # Bound cache size
                 if len(self._cache) > 512:
@@ -487,28 +530,73 @@ class SpoolSignalFeed:
                 return dist
         return None
 
+    def refresh_house_prices(self, market_feed: Any, now_ts: int) -> None:
+        """Refresh 1m close history (about 6.5h) per asset once per minute for house_sigma."""
+        cur_min = now_ts // 60
+        if self._house_px_minute == cur_min:
+            return
+        for asset in ASSET_UNIVERSE:
+            _, coin = HL_SYMBOLS[asset]
+            try:
+                bars = market_feed.fetch_recent_candles(
+                    coin, now_ts - (RV_MIN + 30) * 60, now_ts + 60
+                )
+            except Exception as exc:
+                log(f"WARN house price fetch failed for {asset} ({coin}): {exc}")
+                continue
+            px = self._house_px.setdefault(asset, {})
+            for b in bars:
+                # Only completed 1m bars (bar start strictly before the current minute)
+                if b.close > 0 and b.ts < cur_min * 60:
+                    px[b.ts // 60] = b.close
+            cutoff = cur_min - (RV_MIN + 180)
+            for m in [m for m in px if m < cutoff]:
+                del px[m]
+        self._house_px_minute = cur_min
+
+    @staticmethod
+    def _advance_round(
+        cur_map: dict[str, EnsembleDistribution],
+        prev_map: dict[str, EnsembleDistribution],
+        asset: str,
+        new: EnsembleDistribution | None,
+    ) -> tuple[EnsembleDistribution | None, EnsembleDistribution | None]:
+        """Return (current, previous distinct round). prev changes only when a newer distinct round arrives."""
+        cur = cur_map.get(asset)
+        if new is not None:
+            if cur is None:
+                cur_map[asset] = new
+                cur = new
+            elif new.round_ts > cur.round_ts:
+                prev_map[asset] = cur
+                cur_map[asset] = new
+                cur = new
+        return cur_map.get(asset), prev_map.get(asset)
+
     def fetch_signals(self, now_ts: int) -> dict[str, AssetSignal]:
         credit = self._credit_weights()
         hour_ts = (now_ts // 3600) * 3600
         signals: dict[str, AssetSignal] = {}
 
         for asset in ASSET_UNIVERSE:
-            h1 = (
-                self._latest_dist("1h", self.spool_1h, asset, hour_ts, credit, max_lookback_s=300)
+            h1_new = (
+                self._latest_dist(
+                    "1h", self.spool_1h, asset, hour_ts, credit, max_lookback_s=300,
+                    house_anchor_ts=hour_ts,
+                )
                 if asset in ASSETS_1H
                 else None
             )
-            h24 = (
-                self._latest_dist("24h", self.spool_24h, asset, now_ts, credit, max_lookback_s=600)
+            h24_new = (
+                self._latest_dist(
+                    "24h", self.spool_24h, asset, now_ts, credit, max_lookback_s=600,
+                    house_anchor_ts=hour_ts,
+                )
                 if asset in ASSETS_24H
                 else None
             )
-            prev_h1 = self._prev_h1.get(asset)
-            prev_h24 = self._prev_h24.get(asset)
-            if h1 is not None and (prev_h1 is None or prev_h1.round_ts != h1.round_ts):
-                self._prev_h1[asset] = h1
-            if h24 is not None and (prev_h24 is None or prev_h24.round_ts != h24.round_ts):
-                self._prev_h24[asset] = h24
+            h1, prev_h1 = self._advance_round(self._cur_h1, self._prev_h1, asset, h1_new)
+            h24, prev_h24 = self._advance_round(self._cur_h24, self._prev_h24, asset, h24_new)
             signals[asset] = AssetSignal(
                 asset=asset,
                 h1=h1,
@@ -709,6 +797,102 @@ def persist_tick(
     conn.commit()
 
 
+RESET_REQUEST_NAME = "reset_books.request.json"
+_BOOK_TABLES = (
+    "book_state",
+    "holdings",
+    "open_orders",
+    "prev_funding_rates",
+    "marks",
+    "fills",
+    "funding_events",
+)
+
+
+def apply_staged_book_reset(conn: sqlite3.Connection, db_path: str, now_ts: int) -> list[str]:
+    """Apply a staged paper-book reset at runner startup (before books are loaded).
+
+    Looks for <db_dir>/reset_books.request.json, e.g. {"versions": [...], "reason": "..."}.
+    For each listed version: archive its rows into *_archive tables (tagged with
+    archive_utc), delete them from the live tables, and reset strategy_meta
+    started_ts/live_since_utc to now. With no book_state row, load_or_init_simulators
+    starts the book fresh at start_equity, flat. The full DB is also copied with the
+    SQLite backup API first. The request file is renamed to *.done-<utc> afterwards.
+    Runs only at process start, so it is safe relative to a service restart.
+    """
+    req_path = Path(db_path).resolve().parent / RESET_REQUEST_NAME
+    if not req_path.exists():
+        return []
+    req = json.loads(req_path.read_text())
+    versions = [str(v) for v in req.get("versions", [])]
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now_ts))
+    archive_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+
+    backup_path = Path(db_path).resolve().parent / f"{Path(db_path).name}.pre-reset-{stamp}.bak"
+    dst = sqlite3.connect(str(backup_path))
+    try:
+        conn.backup(dst)
+    finally:
+        dst.close()
+
+    for ver in versions:
+        for tbl in _BOOK_TABLES:
+            cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tbl})")]
+            col_list = ", ".join(cols)
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {tbl}_archive AS SELECT *, '' AS archive_utc FROM {tbl} WHERE 0"
+            )
+            conn.execute(
+                f"INSERT INTO {tbl}_archive ({col_list}, archive_utc) "
+                f"SELECT {col_list}, ? FROM {tbl} WHERE version=?",
+                (archive_utc, ver),
+            )
+            conn.execute(f"DELETE FROM {tbl} WHERE version=?", (ver,))
+        meta_cols = [r[1] for r in conn.execute("PRAGMA table_info(strategy_meta)")]
+        col_list = ", ".join(meta_cols)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS strategy_meta_archive AS "
+            "SELECT *, '' AS archive_utc FROM strategy_meta WHERE 0"
+        )
+        conn.execute(
+            f"INSERT INTO strategy_meta_archive ({col_list}, archive_utc) "
+            f"SELECT {col_list}, ? FROM strategy_meta WHERE version=?",
+            (archive_utc, ver),
+        )
+        conn.execute(
+            "UPDATE strategy_meta SET started_ts=?, live_since_utc=? WHERE version=?",
+            (int(now_ts), archive_utc, ver),
+        )
+    conn.commit()
+    req_path.rename(req_path.with_name(f"reset_books.request.done-{stamp}.json"))
+    log(f"Applied staged book reset for versions={versions}; backup={backup_path.name}")
+    return versions
+
+
+def refresh_meta_descriptions(conn: sqlite3.Connection) -> None:
+    """Keep strategy_meta name/description in sync with the registered code."""
+    for ver, strat in build_all_strategies().items():
+        conn.execute(
+            "UPDATE strategy_meta SET name=?, description=? WHERE version=?",
+            (strat.name, strat.description, ver),
+        )
+    conn.commit()
+
+
+def persist_decision_funding_quotes(
+    conn: sqlite3.Connection,
+    ts: int,
+    markets: dict[str, MarketState],
+) -> None:
+    "Persist the live decision-time predicted funding quote per minute for future replay."
+    for asset, m in markets.items():
+        conn.execute(
+            "INSERT OR REPLACE INTO decision_funding_quotes (ts, asset, predicted_funding) VALUES (?,?,?)",
+            (ts, asset, float(m.funding_rate)),
+        )
+    conn.commit()
+
+
 def run_once(
     conn: sqlite3.Connection,
     sims: dict[str, Simulator],
@@ -720,7 +904,9 @@ def run_once(
     aligned_ts = (ts // 60) * 60
     markets, completed_bars = market_feed.fetch_markets(aligned_ts)
     persist_l2_snapshots(conn, aligned_ts, markets)
+    signal_feed.refresh_house_prices(market_feed, aligned_ts)
     signals = signal_feed.fetch_signals(aligned_ts)
+    persist_decision_funding_quotes(conn, aligned_ts, markets)
 
     for ver, sim in sims.items():
         res = sim.step(
@@ -745,7 +931,9 @@ def main() -> None:
 
     risk = RiskConfig()
     conn = open_db(args.db)
+    apply_staged_book_reset(conn, args.db, int(time.time()))
     sims = load_or_init_simulators(conn, risk, int(time.time()))
+    refresh_meta_descriptions(conn)
     market_feed = HyperliquidPublicFeed()
     signal_feed = SpoolSignalFeed(args.spool_1h, args.spool_24h, args.bx_latest)
 
