@@ -187,6 +187,11 @@ class OpenOrder:
     price: float
     size: float  # positive base asset units
     placed_ts: int
+    # Real (unfloored) wall-clock unix seconds when the order became active.
+    # None means unknown (legacy rows): placed_ts is used instead.
+    activated_ts: int | None = None
+    # Real (unfloored) unix seconds when the order was cancelled/replaced (None while resting).
+    cancelled_ts: int | None = None
 
 
 @dataclass(frozen=True)

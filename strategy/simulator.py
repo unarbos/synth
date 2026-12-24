@@ -28,9 +28,11 @@ Honest execution model:
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN
+from collections.abc import Iterable, Mapping
 from typing import Literal
 
 from .types import (
@@ -53,6 +55,12 @@ from .types import (
 
 # Conservative extra penalty (5 bps) if a taker order overflows top-20 L2 depth
 _L2_OVERFLOW_PENALTY = 0.0005
+
+
+def ceil_to_minute(ts: int) -> int:
+    """Smallest 1m bar start >= ts (ts itself when ts is exactly on a minute)."""
+    ts = int(ts)
+    return ts if ts % 60 == 0 else (ts // 60 + 1) * 60
 
 
 def round_hl_price(
@@ -176,6 +184,11 @@ class Simulator:
         self._ledger: dict[str, _AssetLedger] = {a: _AssetLedger() for a in assets}
         self._open_orders: dict[str, list[OpenOrder]] = {a: [] for a in assets}
         self._prev_funding_rate: dict[str, float] = {}
+        # Per-asset start ts of the last 1m bar consumed for passive fills: each
+        # candle is consumed at most once (no duplicate-bar double fills).
+        self.last_processed_bar_ts: dict[str, int] = {}
+        # Orders cancelled/replaced since the last drain (audit trail, persisted by runner).
+        self.cancelled_orders: list[OpenOrder] = []
         self.marks: list[Mark] = []
         self.fills: list[Fill] = []
         self.funding_events: list[FundingEvent] = []
@@ -377,11 +390,29 @@ class Simulator:
             return 0.0
         return min(size, abs(clipped_dq))
 
+    def _normalize_bars(
+        self,
+        bars: Mapping[str, Candle | Iterable[Candle]] | None,
+    ) -> dict[str, list[Candle]]:
+        out: dict[str, list[Candle]] = {}
+        if not bars:
+            return out
+        for asset, b in bars.items():
+            if b is None:
+                continue
+            lst = [b] if isinstance(b, Candle) else [x for x in b if x is not None]
+            # One entry per bar ts, chronological
+            uniq: dict[int, Candle] = {}
+            for c in lst:
+                uniq.setdefault(int(c.ts), c)
+            out[asset] = [uniq[t] for t in sorted(uniq)]
+        return out
+
     def _process_passive_fills(
         self,
         ts: int,
         markets: dict[str, MarketState],
-        bars: dict[str, Candle] | None,
+        bars: Mapping[str, Candle | Iterable[Candle]] | None,
     ) -> list[Fill]:
         """Process resting passive limit orders against completed 1m bars.
 
@@ -390,73 +421,111 @@ class Simulator:
           risk.passive_volume_cap_frac * bar.volume (shared across all same-side
           resting orders on that asset).
         - Unfilled remainders (including when fill_size == 0) stay resting.
+        - Each asset may receive one bar or a chronological list of bars.
+        - A bar is consumed at most once per asset: bars with
+          bar.ts <= last_processed_bar_ts[asset] are ignored.
+        - No look-back: an order is eligible only on bars that started at or after
+          it became active, i.e. bar.ts >= ceil_to_minute(activated_ts). An order
+          activated at M:45 is first eligible on the (M+1):00 bar.
         """
         tick_fills: list[Fill] = []
-        if not bars:
+        norm = self._normalize_bars(bars)
+        if not norm:
             return tick_fills
 
         vol_cap_frac = max(0.0, float(self.risk.passive_volume_cap_frac))
 
         for asset in self.assets:
-            resting = self._open_orders.get(asset)
-            bar = bars.get(asset)
+            asset_bars = norm.get(asset) or []
             m = markets.get(asset)
-            if not resting or bar is None or m is None or not m.tradable:
+            if not asset_bars or m is None:
+                continue
+            last = self.last_processed_bar_ts.get(asset)
+            for bar in asset_bars:
+                if last is not None and int(bar.ts) <= int(last):
+                    continue  # already consumed: never reuse a candle's volume budget
+                self.last_processed_bar_ts[asset] = int(bar.ts)
+                last = int(bar.ts)
+                resting = self._open_orders.get(asset)
+                if not resting or not m.tradable:
+                    continue
+                tick_fills.extend(self._process_passive_bar(ts, asset, bar, m, markets, vol_cap_frac))
+        return tick_fills
+
+    def _process_passive_bar(
+        self,
+        ts: int,
+        asset: str,
+        bar: Candle,
+        m: MarketState,
+        markets: dict[str, MarketState],
+        vol_cap_frac: float,
+    ) -> list[Fill]:
+        tick_fills: list[Fill] = []
+        resting = self._open_orders.get(asset)
+        if not resting:
+            return tick_fills
+
+        vol_budget = max(0.0, float(bar.volume)) * vol_cap_frac
+        side_vol_remaining: dict[str, float] = {
+            "BUY": vol_budget,
+            "SELL": vol_budget,
+        }
+
+        remaining: list[OpenOrder] = []
+        for order in resting:
+            # No look-back: only bars that began at/after activation can fill
+            act = order.activated_ts if order.activated_ts is not None else order.placed_ts
+            if int(bar.ts) < ceil_to_minute(int(act)):
+                remaining.append(order)
+                continue
+            # Strict trade-through rule: conservative passive fill assumption
+            traded_through = (
+                (order.side == "BUY" and bar.low < order.price)
+                or (order.side == "SELL" and bar.high > order.price)
+            )
+            if not traded_through:
+                remaining.append(order)
                 continue
 
-            vol_budget = max(0.0, float(bar.volume)) * vol_cap_frac
-            side_vol_remaining: dict[str, float] = {
-                "BUY": vol_budget,
-                "SELL": vol_budget,
-            }
+            vol_allowed = min(order.size, side_vol_remaining[order.side])
+            if vol_allowed > 1e-12:
+                fill_size = self._cap_passive_fill_qty(asset, order.side, vol_allowed, markets)
+            else:
+                fill_size = 0.0
 
-            remaining: list[OpenOrder] = []
-            for order in resting:
-                # Strict trade-through rule: conservative passive fill assumption
-                traded_through = (
-                    (order.side == "BUY" and bar.low < order.price)
-                    or (order.side == "SELL" and bar.high > order.price)
+            if fill_size > 1e-12:
+                side_vol_remaining[order.side] = max(
+                    0.0, side_vol_remaining[order.side] - fill_size
                 )
-                if not traded_through:
-                    remaining.append(order)
-                    continue
+                dq = fill_size if order.side == "BUY" else -fill_size
+                f = self._apply_fill(
+                    ts=ts,
+                    asset=asset,
+                    dq=dq,
+                    price=order.price,
+                    mid=m.mid,
+                    liquidity="maker",
+                    reason="passive limit fill",
+                )
+                tick_fills.append(f)
 
-                vol_allowed = min(order.size, side_vol_remaining[order.side])
-                if vol_allowed > 1e-12:
-                    fill_size = self._cap_passive_fill_qty(asset, order.side, vol_allowed, markets)
-                else:
-                    fill_size = 0.0
-
-                if fill_size > 1e-12:
-                    side_vol_remaining[order.side] = max(
-                        0.0, side_vol_remaining[order.side] - fill_size
-                    )
-                    dq = fill_size if order.side == "BUY" else -fill_size
-                    f = self._apply_fill(
-                        ts=ts,
-                        asset=asset,
-                        dq=dq,
+            # Never drop partial or zero-fill remainders: keep unfilled size resting
+            unfilled = order.size - fill_size
+            if unfilled > 1e-12:
+                remaining.append(
+                    OpenOrder(
+                        asset=order.asset,
+                        side=order.side,
                         price=order.price,
-                        mid=m.mid,
-                        liquidity="maker",
-                        reason="passive limit fill",
+                        size=unfilled,
+                        placed_ts=order.placed_ts,
+                        activated_ts=order.activated_ts,
+                        cancelled_ts=order.cancelled_ts,
                     )
-                    tick_fills.append(f)
+                )
 
-                # Never drop partial or zero-fill remainders: keep unfilled size resting
-                unfilled = order.size - fill_size
-                if unfilled > 1e-12:
-                    remaining.append(
-                        OpenOrder(
-                            asset=order.asset,
-                            side=order.side,
-                            price=order.price,
-                            size=unfilled,
-                            placed_ts=order.placed_ts,
-                        )
-                    )
-
-            self._open_orders[asset] = remaining
+        self._open_orders[asset] = remaining
         return tick_fills
 
     def _process_funding(self, ts: int, markets: dict[str, MarketState]) -> list[FundingEvent]:
@@ -559,12 +628,21 @@ class Simulator:
                 capped[a] = (weights[a] * eq) / m.mid
         return capped
 
+    def _cancel_resting(self, asset: str, cancelled_ts: int) -> None:
+        """Cancel resting orders on asset, recording the real cancellation time."""
+        for o in self._open_orders.get(asset) or []:
+            self.cancelled_orders.append(
+                dataclasses.replace(o, cancelled_ts=int(cancelled_ts))
+            )
+        self._open_orders[asset] = []
+
     def _validate_post_only_orders(
         self,
         ts: int,
         asset: str,
         orders: tuple[LimitOrder, ...],
         market: MarketState,
+        activated_ts: int | None = None,
     ) -> list[OpenOrder]:
         """Validate post-only passive limit orders with HL tick rounding."""
         if not market.tradable or market.bid <= 0 or market.ask <= 0:
@@ -604,6 +682,7 @@ class Simulator:
                     price=rounded_px,
                     size=float(o.size),
                     placed_ts=ts,
+                    activated_ts=int(activated_ts) if activated_ts is not None else int(ts),
                 )
             )
         return accepted
@@ -613,9 +692,18 @@ class Simulator:
         ts: int,
         signals: dict[str, AssetSignal],
         markets: dict[str, MarketState],
-        completed_bars: dict[str, Candle] | None = None,
+        completed_bars: Mapping[str, Candle | Iterable[Candle]] | None = None,
+        activated_ts: int | None = None,
     ) -> TickResult:
-        """Advance the simulator by one 1-minute tick."""
+        """Advance the simulator by one 1-minute tick.
+
+        completed_bars: per asset, one completed 1m Candle or a chronological list
+        of completed candles (each candle is consumed at most once per asset).
+        activated_ts: real unfloored unix time at which this tick's orders are
+        placed/cancelled (defaults to ts). Passive orders placed here are only
+        eligible on bars with bar.ts >= ceil_to_minute(activated_ts).
+        """
+        event_ts = int(activated_ts) if activated_ts is not None else int(ts)
         tick_fills: list[Fill] = []
 
         # 1. Process resting passive limit fills against the just-completed 1m bar
@@ -642,11 +730,11 @@ class Simulator:
             intent = decision.intents.get(asset)
             if intent is None:
                 # Cancel-and-replace default: clear resting orders, hold position
-                self._open_orders[asset] = []
+                self._cancel_resting(asset, event_ts)
                 continue
             if intent.keep_existing:
                 continue
-            self._open_orders[asset] = []
+            self._cancel_resting(asset, event_ts)
             if intent.target_position is not None:
                 raw_targets[asset] = float(intent.target_position)
 
@@ -681,7 +769,7 @@ class Simulator:
 
             if intent.limit_orders:
                 self._open_orders[asset] = self._validate_post_only_orders(
-                    ts, asset, intent.limit_orders, m
+                    ts, asset, intent.limit_orders, m, activated_ts=event_ts
                 )
 
         # 5. Mark to market
