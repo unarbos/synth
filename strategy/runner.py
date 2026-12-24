@@ -26,6 +26,19 @@ from typing import Any
 import numpy as np
 
 from .registry import build_all_strategies, github_source_url
+from .signal_select import (
+    DEFAULT_EM_WEIGHTS_CSV,
+    DEFAULT_EM_WEIGHTS_DIR,
+    MAX_AGE_S,
+    META_COLUMNS,
+    PotWeightStore,
+    SignalMeta,
+    blend_weights,
+    distribution_from_components,
+    eligible_rounds_desc,
+    pot_for,
+    rounds_within_max_age,
+)
 from .simulator import Fill, FundingEvent, Mark, Simulator
 from .types import (
     ASSET_UNIVERSE,
@@ -44,7 +57,8 @@ from .types import (
 HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 DEFAULT_SPOOL_1H = os.environ.get("SN50_SPOOL_1H", "/srv/sn50/spool/1h")
 DEFAULT_SPOOL_24H = os.environ.get("SN50_SPOOL_24H", "/srv/sn50/spool/24h")
-DEFAULT_BX_LATEST = os.environ.get("SN50_BX_LATEST", "/srv/sn50/bx/data/latest.json")
+DEFAULT_BX_LATEST = os.environ.get("SN50_BX_LATEST", "/srv/sn50/bx/data/latest.json")  # legacy, unused for weights
+DEFAULT_BX_DB = os.environ.get("SN50_BX_DB", "/srv/sn50/bx/data/bx.sqlite")
 DEFAULT_DB = os.environ.get("SN50_STRATEGY_DB", "/var/lib/sn50-strategy/strategy.sqlite")
 RV_MIN = 360  # 6h of 1m log returns for house sigma
 L2_MAX_LEVELS = 20
@@ -139,6 +153,21 @@ CREATE TABLE IF NOT EXISTS funding_events (
     qty REAL NOT NULL,
     oracle_px REAL NOT NULL,
     payment REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS decision_signal_meta (
+    ts INTEGER NOT NULL,
+    asset TEXT NOT NULL,
+    horizon TEXT NOT NULL,
+    pot TEXT,
+    round_ts INTEGER,
+    round_age_s INTEGER,
+    prev_round_ts INTEGER,
+    weight_vintage TEXT,
+    responders INTEGER,
+    responder_weight_coverage REAL,
+    house_weight REAL,
+    fallback_mode TEXT,
+    PRIMARY KEY (ts, asset, horizon)
 );
 CREATE TABLE IF NOT EXISTS decision_funding_quotes (
     ts INTEGER NOT NULL,
@@ -431,6 +460,9 @@ class SpoolSignalFeed:
         spool_1h: str = DEFAULT_SPOOL_1H,
         spool_24h: str = DEFAULT_SPOOL_24H,
         bx_latest: str = DEFAULT_BX_LATEST,
+        em_weights_dir: str = DEFAULT_EM_WEIGHTS_DIR,
+        em_weights_csv: str = DEFAULT_EM_WEIGHTS_CSV,
+        bx_db: str = DEFAULT_BX_DB,
     ) -> None:
         self.spool_1h = spool_1h
         self.spool_24h = spool_24h
@@ -447,15 +479,12 @@ class SpoolSignalFeed:
         # House realized-vol price history: asset -> {minute_index: close}
         self._house_px: dict[str, dict[int, float]] = {}
         self._house_px_minute: int | None = None
-        self._cache: dict[tuple[str, int, str], EnsembleDistribution | None] = {}
-
-    def _credit_weights(self) -> dict[int, float]:
-        try:
-            with open(self.bx_latest) as f:
-                w = json.load(f).get("weights_by_uid") or {}
-            return {int(k): float(v) for k, v in w.items() if float(v) > 0}
-        except Exception:
-            return {}
+        # Per-round cache: (horizon, round_ts, asset, vintage label) -> (subs, sigma_round)
+        self._subs_cache: dict[tuple[str, int, str], list[tuple[int, str, np.ndarray]]] = {}
+        self.weights = PotWeightStore.from_sources(em_weights_dir, em_weights_csv)
+        self.bx_db = bx_db
+        self.last_meta: list[SignalMeta] = []
+        self._sigma_cache: dict[tuple[str, int, str], float | None] = {}
 
     def _round_subs(self, spool_dir: str, round_ts: int, asset: str) -> list[tuple[int, str, np.ndarray]]:
         out: list[tuple[int, str, np.ndarray]] = []
@@ -491,44 +520,132 @@ class SpoolSignalFeed:
                 uniq.append(row)
         return uniq
 
-    def _latest_dist(
+    def _subs_cached(self, horizon: str, spool_dir: str, rt: int, asset: str) -> list[tuple[int, str, np.ndarray]]:
+        key = (horizon, rt, asset)
+        if key not in self._subs_cache:
+            self._subs_cache[key] = self._round_subs(spool_dir, rt, asset)
+            if len(self._subs_cache) > 4096:
+                self._subs_cache.clear()
+        return self._subs_cache[key]
+
+    def _round_sigma(self, horizon: str, asset: str, rt: int) -> float | None:
+        """sigma_1h of the round: BX rmeta (the sigma the BX binned counts use) when readable,
+        else the runner's own house_sigma at the round start."""
+        key = (horizon, rt, asset)
+        if key in self._sigma_cache:
+            return self._sigma_cache[key]
+        sig: float | None = None
+        if self.bx_db and os.path.exists(self.bx_db):
+            try:
+                conn = sqlite3.connect(f"file:{self.bx_db}?mode=ro", uri=True, timeout=10)
+                try:
+                    row = conn.execute(
+                        "SELECT sigma FROM rmeta WHERE comp=? AND asset=? AND T=?",
+                        (horizon, asset, int(rt)),
+                    ).fetchone()
+                finally:
+                    conn.close()
+                if row and row[0] and float(row[0]) > 0:
+                    sig = float(row[0])
+            except Exception:
+                sig = None
+        if sig is None:
+            sig = house_sigma(self._house_px.get(asset, {}), rt // 60)
+        if sig is None:
+            # Last resort: RMS of the responders' terminal log returns (1h horizon), or /sqrt(24)
+            # for the 24h terminal horizon, so the BX binning still has a scale.
+            subs = self._subs_cached(horizon, self.spool_1h if horizon == "1h" else self.spool_24h, rt, asset)
+            if subs:
+                allr = np.concatenate([lr for _, _, lr in subs])
+                rms = float(np.sqrt(np.mean(allr ** 2))) if len(allr) else 0.0
+                if rms > 0:
+                    sig = rms if horizon == "1h" else rms / math.sqrt(24.0)
+        if sig is not None:
+            self._sigma_cache[key] = sig
+            if len(self._sigma_cache) > 4096:
+                self._sigma_cache.clear()
+        return sig
+
+    def _build_round(
         self,
         horizon: str,
-        spool_dir: str,
         asset: str,
-        target_ts: int,
-        credit: dict[int, float],
-        max_lookback_s: int = 300,
-        house_anchor_ts: int | None = None,
-    ) -> EnsembleDistribution | None:
-        base_ts = (target_ts // 60) * 60
-        for back in range(0, max_lookback_s + 1, 60):
-            rt = base_ts - back
-            key = (horizon, rt, asset)
-            # house_vol exactly as the paper trader stores it (and backtest.py reads it):
-            # house_sigma(px_hist, T // 60) at the hourly signal anchor T. Recomputed on
-            # every call (also for cached rounds) so it tracks the hourly anchor.
-            anchor = house_anchor_ts if house_anchor_ts is not None else rt
-            if key in self._cache:
-                cached = self._cache[key]
-                if cached is not None:
-                    h_vol = house_sigma(self._house_px.get(asset, {}), anchor // 60)
-                    return dataclasses.replace(
-                        cached,
-                        house_vol=h_vol,
-                        house_p_up=(0.5 * math.erfc((h_vol / 2.0) / math.sqrt(2.0))) if (h_vol and h_vol > 0) else None,
-                    )
-                continue
-            subs = self._round_subs(spool_dir, rt, asset)
-            if subs:
-                h_vol = house_sigma(self._house_px.get(asset, {}), anchor // 60)
-                dist = aggregate_ensemble(horizon, rt, subs, credit, house_vol=h_vol)
-                self._cache[key] = dist
-                # Bound cache size
-                if len(self._cache) > 512:
-                    self._cache.clear()
-                return dist
-        return None
+        rt: int,
+        decision_ts: int,
+        house_anchor_ts: int,
+    ) -> tuple[EnsembleDistribution | None, SignalMeta]:
+        spool_dir = self.spool_1h if horizon == "1h" else self.spool_24h
+        subs = self._subs_cached(horizon, spool_dir, rt, asset)
+        pot = pot_for(horizon, asset)
+        vintage = self.weights.as_of(pot, decision_ts) if pot else None
+        sigma = self._round_sigma(horizon, asset, rt)
+        h_vol = house_sigma(self._house_px.get(asset, {}), house_anchor_ts // 60)
+        blend = blend_weights([(u, h) for u, h, _ in subs], vintage, house_available=sigma is not None)
+        comps = [(lr, w) for (_, _, lr), w in zip(subs, blend.miner_weights) if w > 0]
+        if not comps:  # all responding miners got zero weight but sum > 0 cannot happen; guard
+            comps = [(lr, 1.0 / len(subs)) for _, _, lr in subs]
+        house = None
+        if blend.house_weight > 0 and sigma is not None:
+            from .signal_select import house_bin_probs_sigma
+
+            house = (house_bin_probs_sigma(horizon, sigma), blend.house_weight)
+        dist = distribution_from_components(
+            horizon, rt, comps, house, sigma, h_vol, blend.mode, n_miners=len(subs)
+        )
+        meta = SignalMeta(
+            ts=decision_ts,
+            asset=asset,
+            horizon=horizon,
+            round_ts=rt,
+            round_age_s=int(decision_ts - rt),
+            weight_vintage=vintage.label if vintage else "none",
+            responders=len(subs),
+            responder_weight_coverage=blend.coverage,
+            fallback_mode=blend.mode,
+            pot=pot,
+            house_weight=(vintage.house_weight if vintage else None),
+        )
+        return dist, meta
+
+    def _select(
+        self,
+        horizon: str,
+        asset: str,
+        decision_ts: int,
+        house_anchor_ts: int,
+    ) -> tuple[EnsembleDistribution | None, EnsembleDistribution | None, SignalMeta]:
+        """Latest complete BX-eligible round within max age (+ previous distinct eligible round)."""
+        spool_dir = self.spool_1h if horizon == "1h" else self.spool_24h
+        pot = pot_for(horizon, asset)
+        cands = rounds_within_max_age(horizon, asset, decision_ts)
+        chosen: int | None = None
+        for rt in cands:
+            if self._subs_cached(horizon, spool_dir, rt, asset):
+                chosen = rt
+                break
+        if chosen is None:
+            vintage = self.weights.as_of(pot, decision_ts) if pot else None
+            latest_any = eligible_rounds_desc(horizon, asset, decision_ts, 1)
+            mode = "no_signal_stale" if latest_any else "no_signal"
+            meta = SignalMeta(
+                ts=decision_ts, asset=asset, horizon=horizon, round_ts=None,
+                round_age_s=(int(decision_ts - latest_any[0]) if latest_any else None),
+                weight_vintage=vintage.label if vintage else "none", responders=0,
+                responder_weight_coverage=None, fallback_mode=mode, pot=pot,
+                house_weight=(vintage.house_weight if vintage else None),
+            )
+            return None, None, meta
+        dist, meta = self._build_round(horizon, asset, chosen, decision_ts, house_anchor_ts)
+        # previous distinct eligible round with submissions (for the vol_jump gate), any age
+        prev: EnsembleDistribution | None = None
+        for rt in eligible_rounds_desc(horizon, asset, chosen - 60, 3):
+            if self._subs_cached(horizon, spool_dir, rt, asset):
+                prev, _ = self._build_round(horizon, asset, rt, decision_ts, house_anchor_ts)
+                meta.prev_round_ts = rt
+                break
+        if dist is None:
+            meta.fallback_mode = "no_signal_build_failed"
+        return dist, prev, meta
 
     def refresh_house_prices(self, market_feed: Any, now_ts: int) -> None:
         """Refresh 1m close history (about 6.5h) per asset once per minute for house_sigma."""
@@ -554,49 +671,23 @@ class SpoolSignalFeed:
                 del px[m]
         self._house_px_minute = cur_min
 
-    @staticmethod
-    def _advance_round(
-        cur_map: dict[str, EnsembleDistribution],
-        prev_map: dict[str, EnsembleDistribution],
-        asset: str,
-        new: EnsembleDistribution | None,
-    ) -> tuple[EnsembleDistribution | None, EnsembleDistribution | None]:
-        """Return (current, previous distinct round). prev changes only when a newer distinct round arrives."""
-        cur = cur_map.get(asset)
-        if new is not None:
-            if cur is None:
-                cur_map[asset] = new
-                cur = new
-            elif new.round_ts > cur.round_ts:
-                prev_map[asset] = cur
-                cur_map[asset] = new
-                cur = new
-        return cur_map.get(asset), prev_map.get(asset)
-
     def fetch_signals(self, now_ts: int) -> dict[str, AssetSignal]:
-        credit = self._credit_weights()
-        hour_ts = (now_ts // 3600) * 3600
+        """Signals at decision time now_ts: latest complete BX-eligible round per horizon
+        within the max age (24h 75 min, 1h 30 min), weighted by pot-specific mixture weights."""
+        decision_ts = (int(now_ts) // 60) * 60
+        hour_ts = (decision_ts // 3600) * 3600
         signals: dict[str, AssetSignal] = {}
+        meta_rows: list[SignalMeta] = []
 
         for asset in ASSET_UNIVERSE:
-            h1_new = (
-                self._latest_dist(
-                    "1h", self.spool_1h, asset, hour_ts, credit, max_lookback_s=300,
-                    house_anchor_ts=hour_ts,
-                )
-                if asset in ASSETS_1H
-                else None
-            )
-            h24_new = (
-                self._latest_dist(
-                    "24h", self.spool_24h, asset, now_ts, credit, max_lookback_s=600,
-                    house_anchor_ts=hour_ts,
-                )
-                if asset in ASSETS_24H
-                else None
-            )
-            h1, prev_h1 = self._advance_round(self._cur_h1, self._prev_h1, asset, h1_new)
-            h24, prev_h24 = self._advance_round(self._cur_h24, self._prev_h24, asset, h24_new)
+            h1 = prev_h1 = None
+            h24 = prev_h24 = None
+            if asset in ASSETS_1H:
+                h1, prev_h1, m1 = self._select("1h", asset, decision_ts, hour_ts)
+                meta_rows.append(m1)
+            if asset in ASSETS_24H:
+                h24, prev_h24, m24 = self._select("24h", asset, decision_ts, hour_ts)
+                meta_rows.append(m24)
             signals[asset] = AssetSignal(
                 asset=asset,
                 h1=h1,
@@ -604,6 +695,7 @@ class SpoolSignalFeed:
                 prev_h1=prev_h1,
                 prev_h24=prev_h24,
             )
+        self.last_meta = meta_rows
         return signals
 
 
@@ -893,6 +985,23 @@ def persist_decision_funding_quotes(
     conn.commit()
 
 
+def persist_decision_signal_meta(conn: sqlite3.Connection, rows: list[SignalMeta]) -> None:
+    """Per-decision signal provenance (round, age, weight vintage, coverage, fallback)."""
+    for m in rows:
+        conn.execute(
+            """INSERT OR REPLACE INTO decision_signal_meta
+               (ts, asset, horizon, pot, round_ts, round_age_s, prev_round_ts, weight_vintage,
+                responders, responder_weight_coverage, house_weight, fallback_mode)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                m.ts, m.asset, m.horizon, m.pot, m.round_ts, m.round_age_s, m.prev_round_ts,
+                m.weight_vintage, m.responders, m.responder_weight_coverage, m.house_weight,
+                m.fallback_mode,
+            ),
+        )
+    conn.commit()
+
+
 def run_once(
     conn: sqlite3.Connection,
     sims: dict[str, Simulator],
@@ -907,6 +1016,10 @@ def run_once(
     signal_feed.refresh_house_prices(market_feed, aligned_ts)
     signals = signal_feed.fetch_signals(aligned_ts)
     persist_decision_funding_quotes(conn, aligned_ts, markets)
+    try:
+        persist_decision_signal_meta(conn, signal_feed.last_meta)
+    except Exception:
+        log("WARN decision_signal_meta persist failed:\n" + traceback.format_exc())
 
     for ver, sim in sims.items():
         res = sim.step(

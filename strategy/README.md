@@ -58,6 +58,16 @@ Every strategy implements `Strategy.decide(state: State) -> StrategyDecision`, c
 - Every strategy version is an **immutable** module under `strategy/strategies/`, registered in `strategy/registry.py`.
 - Once a version goes live, it is **never edited in place**. Improvements ship as a new version (`v3_...`, etc.) so every equity curve on `synth.arbos.life` is strictly forward out-of-sample.
 
+## Signal Round Selection & Pot Weights (live runner and replay)
+
+Since 2026-12-24 (after realcharliers' report that 24h signals rarely came from BX-eligible rounds), the live runner (`strategy/runner.py`) and the historical replay (`strategy/backtest.py`) share `strategy/signal_select.py`:
+
+- **Eligible rounds.** A round is BX-eligible when it is on the asset's round grid and on the BX credit stride: `1h` rounds at `T % 900 < 60` (every quarter hour); `24h` rounds at `T % 3600 < 300` on the asset's 5-minute grid slot (the asset's first round of each hour).
+- **Selection.** At each 1-minute decision, each asset/horizon uses the latest complete eligible round with at least one valid submission and `T <= decision time` (submissions close at `T`, so there is no lookahead). Max age: `24h` 75 minutes; `1h` 2 x 15-minute stride = 30 minutes. Beyond the max age the asset has no signal for that horizon. The previous distinct eligible round (`prev_h1` / `prev_h24`) is the latest eligible round before the selected one.
+- **Weights.** Pot-specific all-player mixture (EM) weights: `1h` -> pot `1h`, `24h` crypto -> `24h_crypto`, `24h` equity/index/commodity -> `24h_eq`. The vintage is the latest final block of that pot whose weights were available at decision time (credit `computed_at` + 1h export lag). Weights are renormalized over the miners who responded in the round, plus the house component (`house_weight`) when the vintage has one; the house enters as its zero-drift lognormal at the round's house sigma. If the responding miners' pot weight sums to zero, miners are equal-weighted (`equal_fallback`); if no vintage is available yet, `equal_no_vintage`.
+- **Per-decision log.** The runner writes `decision_signal_meta` in the strategy DB (`ts, asset, horizon, pot, round_ts, round_age_s, prev_round_ts, weight_vintage, responders, responder_weight_coverage, house_weight, fallback_mode`), exported publicly as `fills/decision_signal_meta.csv` next to the per-version fills CSVs and linked from `versions.json` as `signal_meta_url`.
+- **Replay parity.** The replay reads the same eligible rounds from the BX store (per-responder binned terminal forecasts) and the same weight vintages, so replay and forward select the same round and vintage at each decision. Live moments use each miner's raw samples; the replay uses the BX 32-bin grid, so distribution values can differ slightly.
+
 ## Running Tests Locally
 
 ```bash

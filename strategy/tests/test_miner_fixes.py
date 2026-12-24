@@ -138,10 +138,18 @@ def test_backtest_settlement_unchanged_by_decision_split() -> None:
 
 # ---------------------------------------------------------------- fix 2: house_vol in runner
 def test_runner_signal_feed_passes_house_vol(monkeypatch) -> None:
+    from strategy.signal_select import PotWeightStore
+
     feed = SpoolSignalFeed.__new__(SpoolSignalFeed)
-    feed._cache = {}
+    feed._subs_cache = {}
+    feed._sigma_cache = {}
     feed._house_px = {}
+    feed.spool_1h = "/nonexistent"
+    feed.spool_24h = "/nonexistent"
+    feed.bx_db = ""
+    feed.weights = PotWeightStore()
     hour = 1_766_498_400
+    assert hour % 3600 == 0
     # flat-ish price history with variation over 6h
     px = {m: 100.0 * (1.0 + 0.001 * ((m % 7) - 3)) for m in range(hour // 60 - 400, hour // 60 + 1)}
     feed._house_px["BTC"] = px
@@ -149,37 +157,37 @@ def test_runner_signal_feed_passes_house_vol(monkeypatch) -> None:
     monkeypatch.setattr(
         SpoolSignalFeed, "_round_subs", lambda self, d, rt, a: [(1, "hk", rng.normal(0, 0.01, 200))]
     )
-    dist = feed._latest_dist("1h", "/nonexistent", "BTC", hour, {}, house_anchor_ts=hour)
-    assert dist is not None
+    dist, _, meta = feed._select("1h", "BTC", hour + 45, hour)
+    assert dist is not None and dist.round_ts == hour
     assert dist.house_vol is not None and dist.house_vol > 0
-    # cached path also carries house_vol
-    dist2 = feed._latest_dist("1h", "/nonexistent", "BTC", hour, {}, house_anchor_ts=hour)
+    dist2, _, _ = feed._select("1h", "BTC", hour + 105, hour)
     assert dist2 is not None and dist2.house_vol == pytest.approx(dist.house_vol)
 
 
 # ---------------------------------------------------------------- fix 3: prev distinct round
-def test_prev_round_held_until_newer_distinct_round() -> None:
-    from strategy.types import EnsembleDistribution
+def test_prev_round_is_previous_distinct_eligible_round(monkeypatch) -> None:
+    from strategy.signal_select import PotWeightStore
 
-    def d(rt: int) -> EnsembleDistribution:
-        return EnsembleDistribution(
-            horizon="1h", round_ts=rt, n_miners=1, weight_mode="equal", mean_ret=0.0,
-            vol=0.01, p_up=0.5, skew=0.0, quantiles={}, left_tail_prob=0.0, right_tail_prob=0.0,
-        )
-
-    cur: dict = {}
-    prev: dict = {}
-    adv = SpoolSignalFeed._advance_round
-    c, p = adv(cur, prev, "BTC", d(100))
-    assert c.round_ts == 100 and p is None
-    c, p = adv(cur, prev, "BTC", d(200))
-    assert c.round_ts == 200 and p.round_ts == 100
-    # same round seen again on later minutes: prev must stay the prior distinct round
-    for _ in range(5):
-        c, p = adv(cur, prev, "BTC", d(200))
-        assert c.round_ts == 200 and p.round_ts == 100
-    c, p = adv(cur, prev, "BTC", d(300))
-    assert c.round_ts == 300 and p.round_ts == 200
+    feed = SpoolSignalFeed.__new__(SpoolSignalFeed)
+    feed._subs_cache = {}
+    feed._sigma_cache = {}
+    feed._house_px = {}
+    feed.spool_1h = "/nonexistent"
+    feed.spool_24h = "/nonexistent"
+    feed.bx_db = ""
+    feed.weights = PotWeightStore()
+    rng = np.random.default_rng(2)
+    monkeypatch.setattr(
+        SpoolSignalFeed, "_round_subs", lambda self, d, rt, a: [(1, "hk", rng.normal(0, 0.01, 200))]
+    )
+    hour = 1_766_498_400
+    # within the same 15-min stride round, prev stays the prior distinct eligible round
+    for dt in (45, 105, 600):
+        cur, prev, meta = feed._select("1h", "BTC", hour + dt, hour)
+        assert cur.round_ts == hour and prev.round_ts == hour - 900
+    cur, prev, meta = feed._select("1h", "BTC", hour + 900 + 45, hour)
+    assert cur.round_ts == hour + 900 and prev.round_ts == hour
+    assert meta.prev_round_ts == hour
 
 
 # ---------------------------------------------------------------- fix 4: centered tails

@@ -38,6 +38,7 @@ import math
 import os
 import sqlite3
 import struct
+import zlib
 import tempfile
 import time
 import urllib.request
@@ -46,6 +47,18 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .registry import build_strategy, github_source_url, list_versions
+from .signal_select import (
+    DEFAULT_EM_WEIGHTS_CSV,
+    DEFAULT_EM_WEIGHTS_DIR,
+    MAX_AGE_S,
+    PotWeightStore,
+    binned_moments,
+    blend_weights,
+    distribution_from_binned,
+    eligible_rounds_desc,
+    pot_for,
+    rounds_within_max_age,
+)
 from .simulator import Mark, Simulator, compute_metrics
 from .types import (
     ASSETS_1H,
@@ -97,9 +110,161 @@ class HistoricalTape:
     # asset -> {bar_start_ts: Candle} (real 1m OHLCV bars from HL candleSnapshot)
     candles_by_asset: dict[str, dict[int, Candle]] = field(default_factory=dict)
     candle_source: str = "synthetic_mids"
+    # (horizon, asset) -> {round_T: [(uid, hotkey, 32-bin hist of the terminal horizon)]}
+    bx_rounds: dict = field(default_factory=dict)
+    # (horizon, asset, round_T) -> sigma_1h (BX rmeta)
+    bx_sigma: dict = field(default_factory=dict)
+    # asset -> {hour_ts: house_vol} from the legacy paper signals (hourly anchor)
+    house_vol_by_asset: dict = field(default_factory=dict)
+    weights: Any = None
     n_signals_total: int = 0
     n_signals_real_tails: int = 0
     n_signals_normal_fallback: int = 0
+
+
+def _decode_counts(blob: bytes) -> Any:
+    import numpy as np
+
+    if blob[:1] == b"x":  # zlib-compressed extracts (tests)
+        blob = zlib.decompress(blob[1:])
+    return np.frombuffer(blob, dtype="<u2").reshape(4, 32).astype(np.float64)
+
+
+def load_bx_eligible_rounds(
+    bx_db_path: str,
+    assets: tuple[str, ...],
+    horizons: tuple[str, ...] = ("1h", "24h"),
+) -> tuple[dict, dict]:
+    """BX-eligible rounds per (horizon, asset) with each responder's terminal-horizon binned forecast.
+
+    Terminal slice: 1h -> 60 min (index 3 of [5, 15, 30, 60]); 24h -> 1440 min (index 3 of
+    [5, 30, 180, 1440]). Eligibility: 1h T % 900 < 60; 24h T % 3600 < 300 on the asset grid.
+    """
+    from .signal_select import is_eligible
+
+    rounds: dict = {}
+    sigma: dict = {}
+    if not bx_db_path or not os.path.exists(bx_db_path):
+        return rounds, sigma
+    conn = sqlite3.connect(f"file:{bx_db_path}?mode=ro", uri=True, timeout=60)
+    try:
+        ph = ",".join("?" for _ in assets)
+        ens_cols = {r[1] for r in conn.execute("PRAGMA table_info(ens)")}
+        hk_col = "hotkey" if "hotkey" in ens_cols else "CAST(uid AS TEXT)"
+        for comp in horizons:
+            stride, win = (900, 60) if comp == "1h" else (3600, 300)
+            for asset, t, sg in conn.execute(
+                f"SELECT asset, T, sigma FROM rmeta WHERE comp=? AND asset IN ({ph}) AND T % ? < ? AND sigma > 0",
+                (comp, *assets, stride, win),
+            ):
+                sigma[(comp, str(asset), int(t))] = float(sg)
+            seen: dict = defaultdict(set)
+            for asset, t, uid, hotkey, blob in conn.execute(
+                f"SELECT asset, T, uid, {hk_col}, counts FROM ens WHERE comp=? AND asset IN ({ph})"
+                f" AND T % ? < ? ORDER BY T",
+                (comp, *assets, stride, win),
+            ):
+                asset = str(asset)
+                t = int(t)
+                if blob is None or not is_eligible(comp, asset, t) or int(uid) >= 256:
+                    continue
+                hk = str(hotkey or "")
+                if hk in seen[(asset, t)]:
+                    continue
+                try:
+                    c = _decode_counts(bytes(blob))[3]
+                except Exception:
+                    continue
+                if c.sum() <= 0:
+                    continue
+                seen[(asset, t)].add(hk)
+                rounds.setdefault((comp, asset), {}).setdefault(t, []).append((int(uid), hk, c / c.sum()))
+    finally:
+        conn.close()
+    return rounds, sigma
+
+
+class ReplaySignalSelector:
+    """Same round selection and pot weighting as the live runner, on BX binned rounds."""
+
+    def __init__(self, tape: "HistoricalTape") -> None:
+        self.tape = tape
+        self.weights: PotWeightStore = tape.weights or PotWeightStore()
+        self._dist_cache: dict = {}
+        self.meta: list[dict[str, Any]] = []
+
+    def _house_vol(self, asset: str, hour_ts: int) -> float | None:
+        return self.tape.house_vol_by_asset.get(asset, {}).get(hour_ts)
+
+    def build(self, horizon: str, asset: str, rt: int, decision_ts: int, hour_ts: int):
+        miners = self.tape.bx_rounds.get((horizon, asset), {}).get(rt) or []
+        pot = pot_for(horizon, asset)
+        vintage = self.weights.as_of(pot, decision_ts) if pot else None
+        vlabel = vintage.label if vintage else "none"
+        key = (horizon, asset, rt, vlabel, hour_ts)
+        sigma = self.tape.bx_sigma.get((horizon, asset, rt))
+        blend = blend_weights([(u, h) for u, h, _ in miners], vintage, house_available=sigma is not None)
+        meta = {
+            "ts": decision_ts, "asset": asset, "horizon": horizon, "pot": pot, "round_ts": rt,
+            "round_age_s": decision_ts - rt, "weight_vintage": vlabel, "responders": len(miners),
+            "responder_weight_coverage": blend.coverage, "fallback_mode": blend.mode,
+            "house_weight": vintage.house_weight if vintage else None, "prev_round_ts": None,
+        }
+        if key in self._dist_cache:
+            return self._dist_cache[key], meta
+        comps = []
+        moms = []
+        if sigma:
+            for (u, h, hist), w in zip(miners, blend.miner_weights):
+                if w <= 0:
+                    continue
+                comps.append((hist, w))
+                moms.append(binned_moments(hist, sigma, horizon))
+            if not comps and miners:
+                comps = [(hist, 1.0 / len(miners)) for _, _, hist in miners]
+                moms = [binned_moments(hist, sigma, horizon) for _, _, hist in miners]
+        dist = None
+        if sigma and comps:
+            dist = distribution_from_binned(
+                horizon, rt, comps, moms, blend.house_weight, sigma,
+                self._house_vol(asset, hour_ts), blend.mode,
+            )
+        if len(self._dist_cache) > 20000:
+            self._dist_cache.clear()
+        self._dist_cache[key] = dist
+        return dist, meta
+
+    def select(self, horizon: str, asset: str, decision_ts: int, hour_ts: int):
+        rounds = self.tape.bx_rounds.get((horizon, asset), {})
+        pot = pot_for(horizon, asset)
+        chosen = None
+        for rt in rounds_within_max_age(horizon, asset, decision_ts):
+            if rounds.get(rt):
+                chosen = rt
+                break
+        if chosen is None:
+            vintage = self.weights.as_of(pot, decision_ts) if pot else None
+            latest_any = eligible_rounds_desc(horizon, asset, decision_ts, 1)
+            self.meta.append({
+                "ts": decision_ts, "asset": asset, "horizon": horizon, "pot": pot, "round_ts": None,
+                "round_age_s": (decision_ts - latest_any[0]) if latest_any else None,
+                "weight_vintage": vintage.label if vintage else "none", "responders": 0,
+                "responder_weight_coverage": None,
+                "fallback_mode": "no_signal_stale" if latest_any else "no_signal",
+                "house_weight": vintage.house_weight if vintage else None, "prev_round_ts": None,
+            })
+            return None, None
+        dist, meta = self.build(horizon, asset, chosen, decision_ts, hour_ts)
+        prev = None
+        for rt in eligible_rounds_desc(horizon, asset, chosen - 60, 3):
+            if rounds.get(rt):
+                prev, _ = self.build(horizon, asset, rt, decision_ts, hour_ts)
+                meta["prev_round_ts"] = rt
+                break
+        if dist is None:
+            meta["fallback_mode"] = "no_signal_build_failed"
+        self.meta.append(meta)
+        return dist, prev
 
 
 def _hl_post(payload: dict[str, Any], timeout_s: float = 20.0) -> Any:
@@ -411,6 +576,8 @@ def load_tape_from_paper_db(
     half_spread_bps: float = 1.0,
     bx_db_path: str | None = "/srv/sn50/bx/data/bx.sqlite",
     cache_dir: str | None = None,
+    em_weights_dir: str | None = DEFAULT_EM_WEIGHTS_DIR,
+    em_weights_csv: str | None = DEFAULT_EM_WEIGHTS_CSV,
 ) -> HistoricalTape:
     """Load real 1m Hyperliquid mids/candles, hourly ensemble signals (+BX tails), and funding."""
     conn = sqlite3.connect(f"file:{paper_db_path}?mode=ro", uri=True, timeout=30)
@@ -463,6 +630,11 @@ def load_tape_from_paper_db(
         else {}
     )
 
+    house_vol_by_asset: dict[str, dict[int, float]] = defaultdict(dict)
+    for row in raw_signals:
+        if row[7] is not None and row[7] > 0:
+            house_vol_by_asset[str(row[1])][(int(row[0]) // 3600) * 3600] = float(row[7])
+
     signals_by_asset: dict[str, list[tuple[int, EnsembleDistribution]]] = defaultdict(list)
     n_total = 0
     n_real = 0
@@ -497,6 +669,12 @@ def load_tape_from_paper_db(
         except Exception as exc:
             print(f"[backtest] warning: HL fundingHistory fetch failed ({exc}); using DB funding fallback")
 
+    bx_rounds, bx_sigma = (
+        load_bx_eligible_rounds(bx_db_path, tuple(assets))
+        if (bx_db_path and os.path.exists(bx_db_path))
+        else ({}, {})
+    )
+
     candles_by_asset: dict[str, dict[int, Candle]] = {}
     candle_source = "synthetic_mids"
     if fetch_hl_candles:
@@ -519,6 +697,10 @@ def load_tape_from_paper_db(
         candles_by_asset=candles_by_asset,
         candle_source=candle_source,
         n_signals_total=n_total,
+        bx_rounds=bx_rounds,
+        bx_sigma=bx_sigma,
+        house_vol_by_asset=dict(house_vol_by_asset),
+        weights=PotWeightStore.from_sources(em_weights_dir, em_weights_csv),
         n_signals_real_tails=n_real,
         n_signals_normal_fallback=n_total - n_real,
     )
@@ -542,6 +724,7 @@ def run_backtest(
     version: str,
     tape: HistoricalTape,
     risk: RiskConfig | None = None,
+    record_signal_meta: list | None = None,
 ) -> dict[str, Any]:
     """Run one registered strategy deterministically over the historical tape."""
     risk = risk or RiskConfig()
@@ -549,6 +732,7 @@ def run_backtest(
     sim = Simulator(strategy=strat, risk=risk, assets=tape.assets)
 
     # Pre-index signal timestamps per asset for O(log N) lookup
+    selector = ReplaySignalSelector(tape) if tape.bx_rounds else None
     sig_ts_map: dict[str, list[int]] = {
         a: [t for t, _ in tape.signals_by_asset.get(a, [])] for a in tape.assets
     }
@@ -646,16 +830,27 @@ def run_backtest(
                 asks=(),
             )
 
-            # Latest signal with round_T <= ts (no lookahead!)
-            ts_list = sig_ts_map.get(a, [])
-            idx = bisect.bisect_right(ts_list, ts) - 1
-            h1 = sig_list_map[a][idx][1] if idx >= 0 else None
-            prev_h1 = sig_list_map[a][idx - 1][1] if idx >= 1 else None
-            signals[a] = AssetSignal(asset=a, h1=h1, prev_h1=prev_h1)
+            if selector is None:
+                # Synthetic tapes without BX rounds (unit tests): legacy hourly signal series,
+                # still bounded by the 1h max age.
+                ts_list = sig_ts_map.get(a, [])
+                idx = bisect.bisect_right(ts_list, ts) - 1
+                h1 = sig_list_map[a][idx][1] if idx >= 0 else None
+                prev_h1 = sig_list_map[a][idx - 1][1] if idx >= 1 else None
+                if h1 is not None and aligned_ts - h1.round_ts > MAX_AGE_S["1h"]:
+                    h1, prev_h1 = None, None
+                h24, prev_h24 = None, None
+            else:
+                # Latest complete BX-eligible round within max age, pot-specific weights (same as runner)
+                h1, prev_h1 = selector.select("1h", a, aligned_ts, hour_ts) if a in ASSETS_1H else (None, None)
+                h24, prev_h24 = selector.select("24h", a, aligned_ts, hour_ts)
+            signals[a] = AssetSignal(asset=a, h1=h1, prev_h1=prev_h1, h24=h24, prev_h24=prev_h24)
 
         sim.step(aligned_ts, signals, markets, completed_bars=completed_bars)
 
     metrics = compute_metrics(sim.marks, start_equity=risk.start_equity)
+    if record_signal_meta is not None and selector is not None:
+        record_signal_meta.extend(selector.meta)
     series = _hourly_series(sim.marks, start_equity=risk.start_equity)
     t0_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(tape.timestamps[0]))
     t1_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(tape.timestamps[-1]))

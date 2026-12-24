@@ -271,11 +271,45 @@ def export_fills(db_path: str, fills_dir: str) -> dict[str, str]:
         conn.close()
 
 
+SIGNAL_META_COLUMNS = (
+    "ts", "asset", "horizon", "pot", "round_ts", "round_age_s", "prev_round_ts",
+    "weight_vintage", "responders", "responder_weight_coverage", "house_weight", "fallback_mode",
+)
+
+
+def export_signal_meta(db_path: str, fills_dir: str) -> str | None:
+    """Write decision_signal_meta.csv (per-decision round/weight provenance); return relative URL."""
+    if not db_path or not os.path.exists(db_path):
+        return None
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=20)
+    try:
+        has = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='decision_signal_meta'"
+        ).fetchone()
+        if not has:
+            return None
+        rows = conn.execute(
+            f"SELECT {', '.join(SIGNAL_META_COLUMNS)} FROM decision_signal_meta ORDER BY ts, asset, horizon"
+        ).fetchall()
+    finally:
+        conn.close()
+    os.makedirs(fills_dir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=fills_dir, prefix=".decision_signal_meta.", suffix=".csv")
+    with os.fdopen(fd, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(SIGNAL_META_COLUMNS)
+        w.writerows(rows)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, os.path.join(fills_dir, "decision_signal_meta.csv"))
+    return "fills/decision_signal_meta.csv"
+
+
 def build_payload(
     db_path: str,
     legacy_paper_db: str | None = None,
     backtests_path: str | None = None,
     fills_links: dict[str, str] | None = None,
+    signal_meta_url: str | None = None,
 ) -> dict[str, Any]:
     runner_versions = _load_from_strategy_db(db_path)
     runner_by_ver = {v["version"]: v for v in runner_versions}
@@ -307,7 +341,7 @@ def build_payload(
                 v["fills_url"] = link
 
     last_ts = max((v["series"]["last_t"] for v in versions), default=0)
-    return {
+    payload = {
         "schema": "synth-strategy-versions-1",
         "mode": "paper: simulated fills on public Hyperliquid data, no real orders",
         "repo_url": GITHUB_REPO_URL,
@@ -315,6 +349,9 @@ def build_payload(
         "data_as_of_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last_ts)) if last_ts else None,
         "versions": versions,
     }
+    if signal_meta_url:
+        payload["signal_meta_url"] = signal_meta_url
+    return payload
 
 
 def main() -> None:
@@ -333,7 +370,12 @@ def main() -> None:
     except Exception as exc:  # never block the versions export on fills
         print(f"fills export failed: {exc}")
         fills_links = {}
-    payload = build_payload(args.db, args.legacy_paper_db, args.backtests, fills_links)
+    try:
+        signal_meta_url = export_signal_meta(args.db, fills_dir)
+    except Exception as exc:  # never block the versions export
+        print(f"signal meta export failed: {exc}")
+        signal_meta_url = None
+    payload = build_payload(args.db, args.legacy_paper_db, args.backtests, fills_links, signal_meta_url)
     os.makedirs(out_dir, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=out_dir, prefix=".versions.")
     with os.fdopen(fd, "w") as f:
