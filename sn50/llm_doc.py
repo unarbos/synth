@@ -55,7 +55,32 @@ SCORING_FILES = frozenset((
     "sn50/publisher.py", "sn50/weight_setter.py",
 ))
 # Role whose running tree is the source of a public file. Default is "app".
+STRATEGY_PUBLIC_CODE = [
+    "strategy/README.md",
+    "strategy/__init__.py",
+    "strategy/backtest.py",
+    "strategy/registry.py",
+    "strategy/runner.py",
+    "strategy/signal_select.py",
+    "strategy/simulator.py",
+    "strategy/types.py",
+    "strategy/strategies/__init__.py",
+    "strategy/strategies/v0_baseline.py",
+    "strategy/strategies/v1_tail_gated_mm.py",
+    "strategy/strategies/v2_tail_gated_carry.py",
+    "strategy/tests/test_backtest.py",
+    "strategy/tests/test_fill_timing.py",
+    "strategy/tests/test_miner_fixes.py",
+    "strategy/tests/test_round_selection.py",
+    "strategy/tests/test_runner_memo.py",
+    "strategy/tests/test_signal_loader.py",
+    "strategy/tests/test_simulator.py",
+    "strategy/tests/test_versions_json.py",
+]
+PUBLIC_CODE.extend(STRATEGY_PUBLIC_CODE)
+
 FILE_ROLE = {
+    **{r: "strategy" for r in STRATEGY_PUBLIC_CODE},
     "sn50/weight_setter.py": "setter",
     **{r: "bx" for r in (
         "sn50/bx.py", "sn50/bx_density.py", "sn50/bx_data.py", "sn50/bx_house.py",
@@ -71,12 +96,14 @@ MIRROR_ROLES = {
     "sn50/weight_setter.py": ("setter", "app"),
 }
 DEFAULT_RUNNING_ROOTS = {
+    "strategy": pathlib.Path("/srv/sn50/strategy-runner"),
     "app": pathlib.Path("/srv/sn50/app"),
     "bx": pathlib.Path("/srv/sn50/bx/app"),
     "setter": pathlib.Path("/srv/sn50/setter/app"),
     "ingest": pathlib.Path("/srv/sn50/app"),
 }
 RUNNING_UNITS = {
+    "strategy": "sn50-strategy-runner.service",
     "app": "sn50-llmtxt.service",
     "bx": "sn50-bx-shadow.service",
     "setter": "sn50-weight-setter.service",
@@ -691,6 +718,17 @@ def build(app, base_url, chain, bx_latest, ledger_start, validator, bucket_url, 
             "  running BX scorer bx_shadow.py, the weight setter, the dry-run weights path, this generator); tests/; tools/push_client.py (reference",
             "  miner client), tools/public_backtest.py, tools/public_replay.py (rebuild credit from the public dump) and tools/public_audit.py; web/ (this file's template and changelog); deploy/systemd/",
             "  (service units).",
+            "- Canonical Hyperliquid paper-trading strategy: the tarball also contains strategy/ from the running strategy runner.",
+            f"  Individual files: {base_url}strategy/code/README.md ; GitHub: https://github.com/unarbos/synth/tree/main/strategy .",
+            "  This package is paper trading only and does not affect scoring or weights.",
+            "  Each strategy version has a JSON memo: decide(state) reads state.memo and saves a replacement by returning",
+            "  StrategyDecision(..., memo=new_memo) on any 1-minute tick. The memo is committed in the same transaction as that",
+            "  version's book and positions and is restored on restart. state.memo_missing is true when the memo is missing or unreadable",
+            "  (state.memo_error describes unreadable data); state.is_new_book identifies a fresh book. The runner never reconstructs",
+            "  a missing memo. If one version fails during a tick, its uncommitted writes are rolled back, its previous state is",
+            "  restored, the error is recorded in decision_errors, and the other versions continue.",
+            "  Holding a position (keep_existing=True, or no target_position) keeps its units even if price drift takes the book",
+            "  above the per-asset or gross limit; risk caps apply to new targets and passive fills.",
             "- Not included: private keys, cloud credentials, firewall configuration, load-test and simulated-miner tooling,",
             "  and internal research notes.",
             "- The CRPS reference scorer and the ingest format check import Synth's validator package",

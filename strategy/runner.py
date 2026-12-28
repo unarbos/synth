@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import glob
 import json
@@ -41,7 +42,7 @@ from .signal_select import (
     pot_for,
     rounds_within_max_age,
 )
-from .simulator import Fill, FundingEvent, Mark, Simulator
+from .simulator import Fill, FundingEvent, Mark, Simulator, decode_memo, encode_memo
 from .types import (
     ASSET_UNIVERSE,
     ASSETS_1H,
@@ -190,6 +191,21 @@ CREATE TABLE IF NOT EXISTS decision_signal_meta (
     fallback_mode TEXT,
     PRIMARY KEY (ts, asset, horizon)
 );
+CREATE TABLE IF NOT EXISTS strategy_memo (
+    version TEXT PRIMARY KEY,
+    memo_json TEXT NOT NULL,
+    updated_ts INTEGER
+);
+CREATE TABLE IF NOT EXISTS decision_errors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    error_type TEXT NOT NULL,
+    error TEXT NOT NULL,
+    traceback TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS decision_errors_version_ts ON decision_errors (version, ts);
 CREATE TABLE IF NOT EXISTS decision_funding_quotes (
     ts INTEGER NOT NULL,
     asset TEXT NOT NULL,
@@ -1033,6 +1049,7 @@ def load_or_init_simulators(
             (ver,),
         ).fetchone()
         if row is not None:
+            sim.has_book = True
             (
                 sim.cash,
                 sim.fees,
@@ -1084,6 +1101,24 @@ def load_or_init_simulators(
                 (ver,),
             ):
                 sim._prev_funding_rate[asset] = float(rate)
+        memo_row = conn.execute(
+            "SELECT memo_json FROM strategy_memo WHERE version=?", (ver,)
+        ).fetchone()
+        if memo_row is not None:
+            try:
+                sim.memo = decode_memo(memo_row[0])
+            except (ValueError, TypeError, RecursionError) as exc:
+                # Never reconstruct or guess a lost memo. The strategy sees it as
+                # missing and can pause; preserve the stored row until replaced.
+                sim.memo = None
+                sim.memo_error = f"unreadable strategy memo: {type(exc).__name__}: {exc}"
+                log(f"ERROR {ver}: {sim.memo_error}")
+                conn.execute(
+                    """INSERT INTO decision_errors
+                       (ts, version, phase, error_type, error, traceback)
+                       VALUES (?,?,?,?,?,?)""",
+                    (now_ts, ver, "load_memo", type(exc).__name__, sim.memo_error, ""),
+                )
         sims[ver] = sim
     conn.commit()
     return sims
@@ -1210,6 +1245,15 @@ def persist_tick(
                VALUES (?,?,?,?,?,?,?)""",
             (ev.ts, version, ev.asset, ev.rate, ev.qty, ev.oracle_px, ev.payment),
         )
+    if sim.memo is not None:
+        conn.execute(
+            """INSERT OR REPLACE INTO strategy_memo (version, memo_json, updated_ts)
+               VALUES (?,?,?)""",
+            (version, encode_memo(sim.memo), sim.last_ts),
+        )
+    elif sim.memo_error is None:
+        conn.execute("DELETE FROM strategy_memo WHERE version=?", (version,))
+    # Book, positions, orders, fills, funding and memo commit together.
     conn.commit()
 
 
@@ -1221,6 +1265,7 @@ _BOOK_TABLES = (
     "cancelled_orders",
     "bar_progress",
     "prev_funding_rates",
+    "strategy_memo",
     "marks",
     "fills",
     "funding_events",
@@ -1363,6 +1408,24 @@ def select_new_bars(
     return out
 
 
+def _snapshot_simulator(
+    sim: Simulator,
+) -> tuple[Simulator, dict[str, tuple[list[Any], int]]]:
+    """Snapshot a book and its strategy before a tick.
+
+    marks, fills and funding_events are append-only histories. Remember their
+    lengths and truncate on rollback instead of deep-copying the entire history
+    every minute. Everything else, including strategy state and memo, is deep-copied.
+    """
+    histories: dict[str, tuple[list[Any], int]] = {}
+    copy_memo: dict[int, Any] = {}
+    for name in ("marks", "fills", "funding_events"):
+        history = getattr(sim, name)
+        histories[name] = (history, len(history))
+        copy_memo[id(history)] = []
+    return copy.deepcopy(sim, copy_memo), histories
+
+
 def run_once(
     conn: sqlite3.Connection,
     sims: dict[str, Simulator],
@@ -1382,19 +1445,58 @@ def run_once(
     except Exception:
         log("WARN decision_signal_meta persist failed:\n" + traceback.format_exc())
 
-    for ver, sim in sims.items():
-        # Feed every finished bar newer than this book's last processed bar, in order
-        # (each candle consumed at most once). Orders are activated at the real,
-        # unfloored tick time ts (~:45 past the minute), not the floored aligned_ts.
-        new_bars = select_new_bars(finished_bars, sim.last_processed_bar_ts, aligned_ts)
-        res = sim.step(
-            ts=aligned_ts,
-            signals=signals,
-            markets=markets,
-            completed_bars=new_bars,
-            activated_ts=ts,
-        )
-        persist_tick(conn, ver, sim, res.mark, res.fills, res.funding_events)
+    # A failed shared metadata write may have left a transaction open. Do not
+    # attach those writes to the first version's transaction.
+    if conn.in_transaction:
+        conn.rollback()
+
+    for ver, sim in list(sims.items()):
+        phase = "snapshot"
+        snapshot = None
+        try:
+            snapshot = _snapshot_simulator(sim)
+            # Feed every finished bar newer than this book's last processed bar, in order
+            # (each candle consumed at most once). Orders are activated at the real,
+            # unfloored tick time ts (~:45 past the minute), not the floored aligned_ts.
+            phase = "step"
+            new_bars = select_new_bars(finished_bars, sim.last_processed_bar_ts, aligned_ts)
+            res = sim.step(
+                ts=aligned_ts,
+                signals=signals,
+                markets=markets,
+                completed_bars=new_bars,
+                activated_ts=ts,
+            )
+            phase = "persist"
+            persist_tick(conn, ver, sim, res.mark, res.fills, res.funding_events)
+        except Exception as exc:
+            tb = traceback.format_exc()
+            try:
+                conn.rollback()
+            except Exception:
+                log(f"ERROR {ver}: rollback failed:\n" + traceback.format_exc())
+            if snapshot is not None:
+                restored, histories = snapshot
+                for name, (history, length) in histories.items():
+                    del history[length:]
+                    setattr(restored, name, history)
+                sims[ver] = restored
+            log(f"ERROR decision {ver} phase={phase}:\n" + tb)
+            try:
+                conn.execute(
+                    """INSERT INTO decision_errors
+                       (ts, version, phase, error_type, error, traceback)
+                       VALUES (?,?,?,?,?,?)""",
+                    (aligned_ts, ver, phase, type(exc).__name__, str(exc), tb),
+                )
+                conn.commit()
+            except Exception:
+                log(f"ERROR {ver}: could not persist decision error:\n" + traceback.format_exc())
+                try:
+                    conn.rollback()
+                except Exception:
+                    log(f"ERROR {ver}: error-log rollback failed:\n" + traceback.format_exc())
+            continue
         if res.fills:
             log(f"TICK {ver} eq=${res.mark.equity:,.2f} fills={len(res.fills)} gross={res.mark.gross_exposure:.2f}")
 

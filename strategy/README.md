@@ -53,6 +53,20 @@ Every strategy implements `Strategy.decide(state: State) -> StrategyDecision`, c
 - **`portfolio` (`PortfolioState`):** `equity`, `cash`, per-asset `positions`, resting `open_orders`, `gross_exposure`, `net_exposure`.
 - **`risk` (`RiskConfig`):** `start_equity` ($1,000,000), `max_leverage` (1.0x), `max_asset_weight` (25%), `taker_fee` (4.5 bps fallback), `maker_fee` (+1.5 bps fallback), `use_asset_fee_schedule` (True), `passive_volume_cap_frac` (0.10), `min_trade_usd` ($100), `max_limit_orders_per_side` (2).
 
+## Per-Version Strategy Memo and Failure Isolation
+
+Each strategy version has its own JSON object memo, stored in the additive `strategy_memo` table.
+
+- **Read:** `decide(state)` receives a copy as `state.memo`, including after a runner restart. Mutating that copy does not save changes.
+- **Write:** Return the complete replacement object in `StrategyDecision(..., memo={...})`. This works on every 1-minute tick, including ticks with no trades and ticks between hourly decisions. Store weights in the memo; positions remain in signed base asset units.
+- **Preserve:** If `StrategyDecision.memo` is `None` (the default), the previous memo is kept.
+- **Clear:** Return an updated object without the pending entries, or `memo={}` to clear all entries while retaining a saved memo. `StrategyDecision(..., clear_memo=True)` deletes the whole memo, so the next tick sees it as missing.
+- **Missing memo:** `state.memo is None` (also `state.memo_missing`) means no readable memo exists. `state.memo_error` describes an unreadable stored memo. `state.is_new_book` is true only on the first tick of a fresh or reset book. A strategy that requires a memo can initialize it on a new book and, if it is missing later, flag the problem and pause without trading. The runner never reconstructs a missing memo.
+- **Atomicity:** `persist_tick()` writes the memo, book state, positions, orders, fills and funding in one SQLite transaction, with one commit per version per tick. A staged book reset archives and removes that version's memo.
+- **Failure isolation:** Before each version runs, the runner snapshots its simulator, strategy and memo. If stepping or persisting fails, the runner rolls back that version's uncommitted writes, restores the snapshot, records the error in `decision_errors` (`ts, version, phase, error_type, error, traceback`), and continues with the next version. The failed version retries on the following tick from its last good state.
+
+The historical backtester uses the same simulator, so it carries the memo between ticks in memory as well.
+
 ## Versioning & Immutability
 
 - Every strategy version is an **immutable** module under `strategy/strategies/`, registered in `strategy/registry.py`.

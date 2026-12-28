@@ -28,7 +28,9 @@ Honest execution model:
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
+import json
 import math
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN
@@ -52,6 +54,38 @@ from .types import (
     Strategy,
     StrategyDecision,
 )
+
+
+def encode_memo(memo: dict) -> str:
+    """Encode a JSON object strictly; reject values JSON would silently change."""
+    if not isinstance(memo, dict):
+        raise ValueError("strategy memo must be a JSON object (dict)")
+
+    def check(value: object) -> None:
+        if isinstance(value, dict):
+            for k, v in value.items():
+                if not isinstance(k, str):
+                    raise ValueError("strategy memo keys must be strings")
+                check(v)
+        elif isinstance(value, (list, tuple)):
+            for v in value:
+                check(v)
+        elif value is not None and not isinstance(value, (str, int, float, bool)):
+            raise ValueError(f"strategy memo contains non-JSON value of type {type(value).__name__}")
+
+    check(memo)
+    return json.dumps(memo, separators=(",", ":"), allow_nan=False)
+
+
+def decode_memo(raw: str) -> dict:
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"invalid JSON constant {value}")
+
+    memo = json.loads(raw, parse_constant=reject_constant)
+    if not isinstance(memo, dict):
+        raise ValueError("strategy memo must be a JSON object (dict)")
+    return memo
+
 
 # Conservative extra penalty (5 bps) if a taker order overflows top-20 L2 depth
 _L2_OVERFLOW_PENALTY = 0.0005
@@ -192,6 +226,9 @@ class Simulator:
         self.marks: list[Mark] = []
         self.fills: list[Fill] = []
         self.funding_events: list[FundingEvent] = []
+        self.memo: dict | None = None
+        self.memo_error: str | None = None
+        self.has_book: bool = False
 
     def fee_rate_for(self, asset: str, liquidity: Literal["taker", "maker"]) -> float:
         """Return the applicable Hyperliquid fee rate (positive = cost paid)."""
@@ -720,8 +757,22 @@ class Simulator:
             markets=markets,
             portfolio=self.portfolio_state(markets),
             risk=self.risk,
+            memo=copy.deepcopy(self.memo),
+            memo_error=self.memo_error,
+            is_new_book=not self.has_book and self.last_ts is None,
         )
         decision = self.strategy.decide(state)
+
+        next_memo = self.memo
+        memo_changed = False
+        if decision.clear_memo:
+            if decision.memo is not None:
+                raise ValueError("cannot set and clear strategy memo in the same decision")
+            next_memo = None
+            memo_changed = True
+        elif decision.memo is not None:
+            next_memo = decode_memo(encode_memo(decision.memo))
+            memo_changed = True
 
         # 4. Apply cancel-and-replace intents
         eq_before = self.equity(markets)
@@ -787,6 +838,10 @@ class Simulator:
             turnover=self.turnover,
             n_trades=self.n_trades,
         )
+        self.memo = next_memo
+        if memo_changed:
+            self.memo_error = None
+        self.has_book = True
         self.marks.append(mark)
         self.last_ts = ts
         return TickResult(

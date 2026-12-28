@@ -10,7 +10,7 @@ portfolio state.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 # All 13 SN50 assets, mapped to their live Hyperliquid perpetual symbols.
 # Crypto perps trade on the main Hyperliquid dex (""); equity/index/commodity
@@ -231,6 +231,17 @@ class State:
     markets: dict[str, MarketState]
     portfolio: PortfolioState
     risk: RiskConfig
+    # This version's last committed JSON memo. None means missing or unreadable;
+    # an empty dict is a valid saved memo. This is a copy: return a replacement
+    # in StrategyDecision.memo to save changes.
+    memo: dict[str, Any] | None = None
+    memo_error: str | None = None
+    # True only before this book's first tick (fresh start or staged reset).
+    is_new_book: bool = False
+
+    @property
+    def memo_missing(self) -> bool:
+        return self.memo is None
 
 
 @dataclass(frozen=True)
@@ -267,6 +278,11 @@ class StrategyDecision:
 
     intents: dict[str, AssetIntent] = field(default_factory=dict)
     note: str = ""
+    # Replacement JSON object for this version's memo. None keeps the previous
+    # memo. Return {} or an updated object to clear pending entries.
+    memo: dict[str, Any] | None = None
+    # Delete the whole memo (the next tick sees it as missing).
+    clear_memo: bool = False
 
 
 @runtime_checkable
