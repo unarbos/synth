@@ -28,9 +28,9 @@ PUBLIC_CODE = [
     "sn50/__init__.py", "sn50/config.py", "sn50/epistula.py", "sn50/ingest.py", "sn50/submission_rules.py",
     "sn50/scorer.py", "sn50/scoring_adapter.py", "sn50/db.py", "sn50/publisher.py", "sn50/metagraph_sync.py",
     "sn50/weights_dryrun.py", "sn50/weight_setter.py", "sn50/bx.py", "sn50/bx_density.py", "sn50/bx_data.py", "sn50/bx_house.py",
-    "sn50/bx_shadow.py", "sn50/bx_synth.py", "sn50/bx_gate.py", "sn50/llm_doc.py", "sn50/bx_pot_credit_publish.py",
+    "sn50/bx_shadow.py", "sn50/bx_straddle.py", "sn50/bx_synth.py", "sn50/bx_gate.py", "sn50/llm_doc.py", "sn50/bx_pot_credit_publish.py",
     "sn50/bx_binned_export.py",
-    "tests/test_bx.py", "tests/test_llm_doc.py", "tests/test_publication_embargo.py", "tests/test_redteam_fixes.py",
+    "tests/test_bx.py", "tests/test_bx_straddle.py", "tests/test_llm_doc.py", "tests/test_publication_embargo.py", "tests/test_redteam_fixes.py",
     "tests/test_weight_setter.py",
     "tests/test_partition.py", "tests/test_bx_pot_credit_publish.py", "tests/test_bx_binned_export.py", "tests/test_public_replay.py",
     "tools/push_client.py", "tools/public_backtest.py", "tools/public_replay.py", "tools/public_audit.py", "tools/bx_runtime.py", "tools/bx_nullshare.py", "tools/bx_shadow_offline.py",
@@ -50,7 +50,7 @@ PUBLIC_CODE = [
 # before publish.
 SCORING_FILES = frozenset((
     "sn50/bx.py", "sn50/bx_density.py", "sn50/bx_data.py", "sn50/bx_house.py",
-    "sn50/bx_shadow.py", "sn50/bx_synth.py", "sn50/bx_gate.py",
+    "sn50/bx_shadow.py", "sn50/bx_straddle.py", "sn50/bx_synth.py", "sn50/bx_gate.py",
     "sn50/ingest.py", "sn50/submission_rules.py", "sn50/scorer.py", "sn50/scoring_adapter.py",
     "sn50/publisher.py", "sn50/weight_setter.py",
 ))
@@ -84,14 +84,14 @@ FILE_ROLE = {
     "sn50/weight_setter.py": "setter",
     **{r: "bx" for r in (
         "sn50/bx.py", "sn50/bx_density.py", "sn50/bx_data.py", "sn50/bx_house.py",
-        "sn50/bx_shadow.py", "sn50/bx_synth.py", "sn50/bx_gate.py",
+        "sn50/bx_shadow.py", "sn50/bx_straddle.py", "sn50/bx_synth.py", "sn50/bx_gate.py",
     )},
 }
 # If both trees have the file, their raw bytes must match (the published tree cannot lie about the scorer/setter).
 MIRROR_ROLES = {
     **{r: ("bx", "app") for r in (
         "sn50/bx.py", "sn50/bx_density.py", "sn50/bx_data.py", "sn50/bx_house.py",
-        "sn50/bx_shadow.py", "sn50/bx_synth.py", "sn50/bx_gate.py",
+        "sn50/bx_shadow.py", "sn50/bx_straddle.py", "sn50/bx_synth.py", "sn50/bx_gate.py",
     )},
     "sn50/weight_setter.py": ("setter", "app"),
 }

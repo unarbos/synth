@@ -29,7 +29,7 @@ import json, os, sqlite3, time, traceback, pathlib, datetime as dt
 import numpy as np
 
 from sn50 import config
-from sn50 import bx, bx_gate
+from sn50 import bx, bx_gate, bx_straddle
 from sn50 import bx_density as D
 from sn50 import bx_data
 from sn50.bx_data import DensityPanel, POT_COMP, POT_ASSETS, STRIDE_S, THIN, on_stride
@@ -801,6 +801,14 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
         credits = {p: {b: c for b, c in cr.items() if bx.launch_block_included(b, LEDGER_START)} for p, cr in credits.items()}
     credits, matured_only = pay_credits(credits, now)
     credits = pay_from_filter(credits)
+    # 2.24 security hotfix: shifted-copy straddles. Pay-time only: keys whose forecasts are the same shape moved up or
+    # down (C_centered < 0.40 and |median shift| > 0.05 on a block of the trailing window) are pooled, so the cluster is
+    # paid on its combined credit and debt. Coldkey-agnostic. Stored block credits are not modified.
+    straddle_clusters = None
+    try:
+        credits, straddle_clusters = bx_straddle.apply_pay_time(con, credits, regs, now, led.hk2key, POT_COMP, POT_ASSETS)
+    except Exception:
+        traceback.print_exc()
     reprice = json.loads(meta(con, "d0_reprice_v24") or "null")
     if mode == "launch" and reprice is None and T_reg:
         # 2.4 one-time entry debt reprice with this epoch's 2.0 P (no carry passed: no state changes in this pass)
@@ -851,6 +859,7 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
                   pay_from_utc={p: utc(t) for p, t in PAY_FROM.items()},
                   d0_reprice={k: v for k, v in (reprice or {}).items() if k != "regs"} or None,
                   absent_fit=D.ABSENT_FIT, makeup=mk,
+                  straddle_clusters=straddle_clusters,
                   keepalive=dict(presence_min=bx.KEEPALIVE_PRESENCE, max_per_registration=bx.KEEPALIVE_MAX, budget=bx.DUST,
                                  by_pot=ka_info))
     (BX_DIR / "latest.json").write_text(json.dumps(latest, indent=1))
