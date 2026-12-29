@@ -467,15 +467,16 @@ distributed to earning pots; burn only if no pot has an earner (section 4.7).
   once with its own P (2.0 credit only). The time, P and each registration's d0 before and after are in latest.json
   `d0_reprice`. A pot in which nobody has p_r > 0 has no P; a registration first seen then gets d0 = cap in that pot.
 - Ramp: weight x min(1, age / {{RAMP_D}} days).
-- w_r proportional to ramp_r * p_r. Keep-alive: each ramped registration with no main pay in a pot gets
-  min({{DUST_PCT}}% / n, 0.01%) of that pot, n = the number of such registrations (at most {{DUST_PCT}}% in total), if
+- w_r proportional to ramp_r * p_r. Keep-alive (2.25): each ramped registration, with or without main pay in a pot, gets
+  min({{DUST_PCT}}% / n, 0.01%) of that pot in addition to its main pay, n = the number of such registrations (at most {{DUST_PCT}}% in total), if
   either its trailing credit there is positive, or (2.9) it answered at least {{KA_PRESENCE_PCT}}% of the pot's rounds in
   the trailing 3 days (counted forecasts / rounds with at least one counted forecast, from the later of the window start
   and its first-seen time) and has a credit entry in at least one of the pot's scored blocks in the trailing window.
   The rest is paid by w_r. Keep-alive is not pay: it keeps a registration that is answering above the zero-weight ones,
   so the chain prunes dormant registrations first (the chain prunes the non-immune UID with the lowest emission, ties
   to the oldest registration). Each epoch's detail records `presence`, `played` and `keepalive` ("trail" or
-  "answered") per registration and pot, and latest.json `keepalive` has the counts and the share per pot.
+  "answered") per registration and pot, and latest.json `keepalive` has the counts and the share per pot. That share
+  counts only the keep-alive component, not the recipients' main pay.
 - If nobody in a pot has ramp_r * p_r > 0, that pot pays nobody by its own rule: there is no fallback to trailing credit
   and no equal split. Its share goes to the pots that do have such a registration, pro rata to their shares (with equal
   thirds: split equally), and is paid inside each receiving pot by that pot's own weights w_r. Example: the eq_24h pot

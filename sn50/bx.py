@@ -14,8 +14,9 @@ Pay (each epoch, per pot; the final weight is the pot-share-weighted sum over po
   2.4: a pot with no P (nobody has positive v in it) prices a new registration's d0 at the cap there (P -> inf), not 0.
   Registrations first seen from NO_ENTRY_DEBT_BEFORE until 2.4 went live are repriced once with the first 2.4 P
   (reprice_entry_debt): their d0 was priced with a P whose nats were mostly 1.x credit (1h d0 was 0).
-  ramp_r = min(1, ramp age / 9.1 d). Main pro rata to ramp * max(0, v); keep-alive: ramped registrations with no main
-  pay get min(DUST / n, KEEPALIVE_MAX) each if their trailing credit is positive OR (2.9) they answered at least
+  ramp_r = min(1, ramp age / 9.1 d). Main pro rata to ramp * max(0, v); keep-alive: every eligible ramped registration,
+  with or without main pay, additionally gets
+  min(DUST / n, KEEPALIVE_MAX) if its trailing credit is positive OR (2.9) it answered at least
   KEEPALIVE_PRESENCE of the pot's rounds in the trailing 3 days and played in at least one of the pot's scored blocks in
   the trailing window; the rest is main (2.9 cap per registration, prepared as 2.5: before, DUST / n each, so one such
   registration took 1% of the pot).
@@ -220,17 +221,17 @@ def bx_weights(regs: dict, credits: dict, now: float, pot_3d=None, pot=None, deb
     pres = np.array([float((presence or {}).get(k, 0.0)) for k in keys])
     played = np.array([any(k in c for b, c in credits.items() if b >= tau_block) for k in keys], dtype=bool)
     answered = (pres >= KEEPALIVE_PRESENCE) & played if presence is not None else np.zeros(n, dtype=bool)
-    dm = (p == 0) & (ramp > 0) & ((trail > 0) | answered)
+    elig = (ramp > 0) & ((trail > 0) | answered)   # 2.25: independent of whether main pay is positive
     if p.sum() > 0:
-        ka = min(DUST / dm.sum(), KEEPALIVE_MAX) if dm.any() else 0.0   # 2.5: per registration, capped
-        w = (1 - ka * dm.sum()) * p / p.sum() + ka * dm
+        ka = min(DUST / elig.sum(), KEEPALIVE_MAX) if elig.any() else 0.0   # 2.5: per registration, capped
+        w = (1 - ka * elig.sum()) * p / p.sum() + ka * elig
     P = pot_3d / float(np.maximum(0.0, v).sum()) if pot_3d and np.maximum(0.0, v).sum() > 0 else None
     det = {k: dict(trail=float(trail[i]), D=float(D[i]), ramp=float(ramp[i]), v=float(v[i]), w=float(w[i]))
            for i, k in enumerate(keys)}
     if presence is not None:      # 2.9: why a registration got keep-alive ("trail", "answered" or None)
         for i, k in enumerate(keys):
             det[k].update(presence=round(float(pres[i]), 4), played=bool(played[i]),
-                          keepalive=("trail" if trail[i] > 0 else "answered") if (dm[i] and w[i] > 0) else None)
+                          keepalive=("trail" if trail[i] > 0 else "answered") if (elig[i] and w[i] > 0) else None)
     return {k: float(w[i]) for i, k in enumerate(keys)}, det, P
 
 

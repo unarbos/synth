@@ -200,7 +200,8 @@ def test_weights_full_distribution_ramp_and_dust():
     credits = {now - bx.BLOCK_S: {("old", 1): 2.0, ("new", 2): 2.0, ("neg", 3): -1.0, ("dust", 4): 0.5}}
     w, det, P = bx.bx_weights(regs, credits, now, pot_3d=28.4)
     assert sum(w.values()) == pytest.approx(1.0)
-    assert w[("new", 2)] == pytest.approx(0.5 * w[("old", 1)], rel=1e-6)          # half-way up the 9.1 d ramp
+    ka = bx.KEEPALIVE_MAX
+    assert w[("new", 2)] - ka == pytest.approx(0.5 * (w[("old", 1)] - ka), rel=1e-6)   # half-way up the 9.1 d ramp
     assert w[("neg", 3)] == 0.0 and w[("dust", 4)] == pytest.approx(bx.KEEPALIVE_MAX)  # in debt, positive window -> keep-alive only (2.5 cap)
     assert P == pytest.approx(28.4 / 4.0)
 
@@ -297,7 +298,8 @@ def test_keepalive_capped_per_registration():
     w, det, _ = bx.bx_weights(regs, credits, now, pot_3d=28.4)
     assert det[("debt", 3)]["v"] < 0
     assert w[("debt", 3)] == pytest.approx(bx.KEEPALIVE_MAX)
-    assert w[("a", 1)] == pytest.approx(3 * w[("b", 2)]) and sum(w.values()) == pytest.approx(1.0)
+    ka = bx.KEEPALIVE_MAX
+    assert w[("a", 1)] - ka == pytest.approx(3 * (w[("b", 2)] - ka)) and sum(w.values()) == pytest.approx(1.0)
     assert w[("debt", 3)] < w[("b", 2)]
     # many qualifiers: DUST / n each (n * KEEPALIVE_MAX > DUST), total DUST
     n = 150
@@ -306,17 +308,22 @@ def test_keepalive_capped_per_registration():
         credits[b][("q", 100 + i)] = 0.01
     w, det, _ = bx.bx_weights(regs, credits, now, pot_3d=28.4)
     qs = [w[k] for k in regs if k[0] in ("q", "debt")]
-    assert all(x == pytest.approx(bx.DUST / (n + 1)) for x in qs) and sum(qs) == pytest.approx(bx.DUST)
+    assert all(x == pytest.approx(bx.DUST / (n + 3)) for x in qs)
+    assert sum(qs) == pytest.approx((n + 1) * bx.DUST / (n + 3))
+    assert n * bx.DUST / (n + 3) < bx.DUST
     assert sum(w.values()) == pytest.approx(1.0)
-    # no qualifier: weights are exactly main pro rata (unchanged from <= 2.4)
+    # two positive earners also receive keep-alive (2.25)
     w, _, _ = bx.bx_weights({k: regs[k] for k in [("a", 1), ("b", 2)]}, {b: {("a", 1): 3.0, ("b", 2): 1.0}}, now, pot_3d=28.4)
-    assert w[("a", 1)] == pytest.approx(0.75) and w[("b", 2)] == pytest.approx(0.25)
+    ka = bx.KEEPALIVE_MAX
+    assert w[("a", 1)] == pytest.approx((1 - 2 * ka) * 0.75 + ka)
+    assert w[("b", 2)] == pytest.approx((1 - 2 * ka) * 0.25 + ka)
 
 
 def test_keepalive_covers_full_answerers_29():
     """2.9 (miner report knight + charliers, #50 2026-12-07): a ramped registration with no main pay and NO positive
     trailing credit gets the capped keep-alive if it answered >= KEEPALIVE_PRESENCE of the pot's rounds and played in a
-    scored block of the window; partial answerers, keys that never played, unramped keys and paid keys do not; total
+    scored block of the window; paid keys also receive it (2.25); partial answerers, keys that never played and unramped
+    keys with no positive trailing credit do not; total
     keep-alive stays <= DUST; presence=None is the 2.5 rule exactly."""
     t0 = 1_800_000_000.0 - (1_800_000_000.0 % bx.BLOCK_S); now = t0 + 20 * 86400; b = now - bx.BLOCK_S
     R = lambda k, born=t0, d0=0.0: bx.Registration(k, k[1], born, d0)
@@ -329,7 +336,9 @@ def test_keepalive_covers_full_answerers_29():
     assert w[("full", 3)] == pytest.approx(bx.KEEPALIVE_MAX) and det[("full", 3)]["keepalive"] == "answered"
     assert w[("pos", 6)] == pytest.approx(bx.KEEPALIVE_MAX) and det[("pos", 6)]["keepalive"] == "trail"
     assert w[("part", 4)] == 0.0 and w[("noplay", 5)] == 0.0 and w[("new", 7)] == 0.0
-    assert det[("a", 1)]["keepalive"] is None and w[("a", 1)] == pytest.approx(3 * w[("b", 2)])
+    ka = bx.KEEPALIVE_MAX
+    assert det[("a", 1)]["keepalive"] == "trail" and det[("b", 2)]["keepalive"] == "trail"
+    assert w[("a", 1)] - ka == pytest.approx(3 * (w[("b", 2)] - ka))
     assert sum(w.values()) == pytest.approx(1.0)
     # presence=None: identical to the 2.5 rule
     w25, _, _ = bx.bx_weights(regs, credits, now, pot_3d=28.4)
@@ -339,11 +348,15 @@ def test_keepalive_covers_full_answerers_29():
     for i in range(n):
         k = ("q", 100 + i); regs[k] = R(k); credits[b][k] = -0.01; pres[k] = 1.0
     w, det, _ = bx.bx_weights(regs, credits, now, pot_3d=28.4, presence=pres)
-    ka = [w[k] for k in regs if det[k]["keepalive"]]
-    assert len(ka) == n + 2 and sum(ka) == pytest.approx(bx.DUST) and all(x == pytest.approx(bx.DUST / (n + 2)) for x in ka)
+    tagged = [k for k in regs if det[k]["keepalive"]]
+    floor = bx.DUST / (n + 4)
+    assert len(tagged) == n + 4
+    assert all(w[k] >= floor - 1e-15 for k in tagged)
+    assert sum(w[k] for k in tagged if regs[k].key not in [("a", 1), ("b", 2)]) == pytest.approx((n + 2) * floor)
+    assert sum(w.values()) == pytest.approx(1.0)
     # nobody earns: the pot stays unpaid (no keep-alive without main pay, unchanged)
-    w, _, _ = bx.bx_weights({("full", 3): regs[("full", 3)]}, {b: {("full", 3): -0.2}}, now, pot_3d=28.4, presence=pres)
-    assert sum(w.values()) == 0.0
+    w, det, _ = bx.bx_weights({("full", 3): regs[("full", 3)]}, {b: {("full", 3): -0.2}}, now, pot_3d=28.4, presence=pres)
+    assert sum(w.values()) == 0.0 and det[("full", 3)]["keepalive"] is None
 
 
 def test_answer_presence_29(tmp_path, monkeypatch):

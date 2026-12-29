@@ -801,14 +801,18 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
         credits = {p: {b: c for b, c in cr.items() if bx.launch_block_included(b, LEDGER_START)} for p, cr in credits.items()}
     credits, matured_only = pay_credits(credits, now)
     credits = pay_from_filter(credits)
-    # 2.24 security hotfix: shifted-copy straddles. Pay-time only: keys whose forecasts are the same shape moved up or
-    # down (C_centered < 0.40 and |median shift| > 0.05 on a block of the trailing window) are pooled, so the cluster is
-    # paid on its combined credit and debt. Coldkey-agnostic. Stored block credits are not modified.
-    straddle_clusters = None
+    # 2.24 security hotfix, hardened in 2.25: shifted-copy straddles. Pay-time only: keys whose forecasts are the same
+    # shape moved up or down on a block of the trailing window (C_centered < 0.40 on at least a quarter of a block of
+    # common rows without open-bin mass, mean |median difference| >= 0.15) are pooled, and the pool is shared by the
+    # members' own positive claims. Coldkey-agnostic; departed keys are dropped before grouping. Stored block credits
+    # are not modified. A failure is recorded in latest.json and in the epoch record (never silent).
+    straddle = {"rule": bx_straddle.RULE_VERSION, "clusters": {}, "shares": {}, "errors": {}}
     try:
-        credits, straddle_clusters = bx_straddle.apply_pay_time(con, credits, regs, now, led.hk2key, POT_COMP, POT_ASSETS)
-    except Exception:
+        credits, straddle = bx_straddle.apply_pay_time(con, credits, regs, now, led.hk2key, POT_COMP, POT_ASSETS,
+                                                       debt_from=NO_DEBT_BEFORE, d0_from=NO_ENTRY_DEBT_BEFORE)
+    except Exception as e:
         traceback.print_exc()
+        straddle["errors"]["*"] = f"{type(e).__name__}: {e}"[:500]
     reprice = json.loads(meta(con, "d0_reprice_v24") or "null")
     if mode == "launch" and reprice is None and T_reg:
         # 2.4 one-time entry debt reprice with this epoch's 2.0 P (no carry passed: no state changes in this pass)
@@ -830,7 +834,7 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
                                          debt_from=NO_DEBT_BEFORE, d0_from=NO_ENTRY_DEBT_BEFORE, presence=presence)
     ka_info = {p: dict(trail=sum(1 for r in d.values() if r.get("keepalive") == "trail"),
                        answered=sum(1 for r in d.values() if r.get("keepalive") == "answered"),
-                       share=round(sum(r["w"] for r in d.values() if r.get("keepalive")), 6)) for p, d in dets.items()}
+                       share=round(min(bx.DUST, bx.KEEPALIVE_MAX * sum(1 for r in d.values() if r.get("keepalive"))), 6)) for p, d in dets.items()}
     st["epochs"] = st.get("epochs", 0) + 1; st["all_empty"] = st.get("all_empty", 0) + int(pinfo["all_pots_empty"])
     meta(con, "pot_carry", json.dumps({"mode": mode, "unpaid": bx.UNPAID_MODE, "last": now, "epochs": st["epochs"],
                                        "all_empty": st["all_empty"], "pots": {p: c.to_json() for p, c in carry.items()}}))
@@ -845,7 +849,7 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
     except Exception: pass
     det = {p: {json.dumps(list(k)): v for k, v in d.items()} for p, d in dets.items()}
     con.execute("INSERT OR REPLACE INTO epochs VALUES(?,?,?,?,?,?,?)",
-                (utc(now), mode, head, json.dumps(vec), json.dumps(dict(regs=det, pots=pinfo["pots"], sink=pinfo["sink"])), json.dumps(Ps), T_reg))
+                (utc(now), mode, head, json.dumps(vec), json.dumps(dict(regs=det, pots=pinfo["pots"], sink=pinfo["sink"], straddle=straddle)), json.dumps(Ps), T_reg))
     if any(Ps.values()): meta(con, "P_by_pot", json.dumps({p: v for p, v in Ps.items() if v}))
     con.commit()
     latest = dict(at_utc=utc(now), mode=mode, dry_run=True, never_sets_weights=True, chain_block=head, P_tao_per_nat_by_pot=Ps,
@@ -859,7 +863,8 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
                   pay_from_utc={p: utc(t) for p, t in PAY_FROM.items()},
                   d0_reprice={k: v for k, v in (reprice or {}).items() if k != "regs"} or None,
                   absent_fit=D.ABSENT_FIT, makeup=mk,
-                  straddle_clusters=straddle_clusters,
+                  straddle_clusters=straddle["clusters"], straddle_shares=straddle["shares"],
+                  straddle_errors=straddle["errors"], straddle_rule=straddle["rule"],
                   keepalive=dict(presence_min=bx.KEEPALIVE_PRESENCE, max_per_registration=bx.KEEPALIVE_MAX, budget=bx.DUST,
                                  by_pot=ka_info))
     (BX_DIR / "latest.json").write_text(json.dumps(latest, indent=1))
