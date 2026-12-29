@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import calendar
 import csv
 import json
 import math
@@ -304,6 +305,58 @@ def export_signal_meta(db_path: str, fills_dir: str) -> str | None:
     return "fills/decision_signal_meta.csv"
 
 
+def _add_comparison_windows(
+    versions: list[dict[str, Any]],
+    db_path: str,
+    legacy_paper_db: str | None,
+) -> None:
+    """Add exact live-only comparison metrics over the same start as stitched books."""
+    stitched = [v for v in versions if v.get("source") == "backtest_to_live" and v.get("live_since_utc")]
+    if not stitched:
+        return
+    preferred = next((v for v in stitched if v["version"] == "v2_tail_gated_carry"), stitched[0])
+    start_utc = preferred["live_since_utc"]
+    try:
+        start_ts = calendar.timegm(time.strptime(start_utc[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (ValueError, TypeError):
+        return
+    for v in versions:
+        if v.get("source") not in ("legacy_paper_book", "strategy_runner"):
+            continue
+        live_since = v.get("live_since_utc")
+        if not live_since or live_since >= start_utc:
+            continue
+        if v.get("source") == "legacy_paper_book":
+            path, table_filter, key = legacy_paper_db, "book=?", "ensemble"
+        else:
+            path, table_filter, key = db_path, "version=?", v["version"]
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=20)
+            try:
+                before = conn.execute(
+                    f"SELECT ts, equity FROM marks WHERE {table_filter} AND ts<=? ORDER BY ts DESC LIMIT 1",
+                    (key, start_ts),
+                ).fetchone()
+                last = conn.execute(
+                    f"SELECT ts, equity FROM marks WHERE {table_filter} ORDER BY ts DESC LIMIT 1",
+                    (key,),
+                ).fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            print(f"comparison window export failed for {v['version']}: {exc}")
+            continue
+        if before and last and float(before[1]) > 0 and int(last[0]) >= start_ts:
+            b, e = float(before[1]), float(last[1])
+            v["comparison_live_metrics"] = {
+                "start_utc": start_utc,
+                "net_pnl": round(e - b, 2),
+                "return_pct": round(e / b - 1.0, 5),
+            }
+
+
 def build_payload(
     db_path: str,
     legacy_paper_db: str | None = None,
@@ -340,10 +393,13 @@ def build_payload(
             if link:
                 v["fills_url"] = link
 
+    _add_comparison_windows(versions, db_path, legacy_paper_db)
+
     last_ts = max((v["series"]["last_t"] for v in versions), default=0)
     payload = {
         "schema": "synth-strategy-versions-1",
         "mode": "paper: simulated fills on public Hyperliquid data, no real orders",
+        "default_version": "v2_tail_gated_carry",
         "repo_url": GITHUB_REPO_URL,
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "data_as_of_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last_ts)) if last_ts else None,

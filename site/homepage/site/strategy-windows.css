@@ -1,0 +1,23 @@
+#paper .hsCap{max-width:none}
+#strategy-windows{margin-top:16px;color:var(--landing-muted);font-size:13px;line-height:1.4}
+#strategy-windows[hidden]{display:none}
+#strategy-windows .strategyWindowsScroll{overflow-x:auto}
+#strategy-windows table{width:100%;border-collapse:collapse;text-align:left}
+#strategy-windows caption{text-align:left;margin-bottom:8px;color:var(--landing-text);font-weight:500}
+#strategy-windows th,#strategy-windows td{padding:10px 12px;border-bottom:1px solid var(--landing-border);vertical-align:top;text-align:left}
+#strategy-windows thead th{font-size:12px;font-weight:500}
+#strategy-windows tbody th{font-weight:500;color:var(--landing-text);overflow-wrap:break-word;width:30%}
+#strategy-windows tr.selected{background:var(--landing-surface)}
+#strategy-windows td b{display:block;color:var(--landing-text);font-weight:500;font-variant-numeric:tabular-nums}
+#strategy-windows .strategyWindowLabel{display:block;color:var(--landing-text);margin-bottom:2px}
+#strategy-windows .strategyWindowRange{display:block;color:var(--landing-subtle);font-size:12px;margin-top:3px}
+#strategy-windows p{margin:8px 0 0;color:var(--landing-subtle);font-size:12px}
+@media(max-width:600px){
+ #strategy-windows table,#strategy-windows tbody{display:block}
+ #strategy-windows thead{display:none}
+ #strategy-windows caption{display:block}
+ #strategy-windows tbody tr{display:grid;grid-template-columns:1fr 1fr;border-bottom:1px solid var(--landing-border);padding:6px 0}
+ #strategy-windows tbody th{grid-column:1/-1}
+ #strategy-windows th,#strategy-windows td{padding:4px 8px;border:0;overflow-wrap:anywhere}
+ #strategy-windows tbody td:nth-child(2)::before{content:"Since 24 Dec (live)";display:block;color:var(--landing-text);margin-bottom:2px}
+}

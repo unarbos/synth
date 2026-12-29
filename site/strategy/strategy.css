@@ -54,3 +54,6 @@ a.code-link:hover { text-decoration: underline; }
 .empty { text-align: center; color: var(--muted); padding: 24px; }
 .ftr { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 12px; margin-top: 20px; }
 .ftr a { color: var(--accent); text-decoration: none; }
+
+.windowTable td, .windowTable th, #versions-table td.windowCell { white-space: normal; vertical-align: top; }
+.windowTable .ver-desc, #versions-table td.windowCell .ver-desc { min-width: 180px; }

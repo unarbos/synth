@@ -6,7 +6,7 @@
   <title>Synth SN50 — Strategy Versions (Hyperliquid Paper)</title>
   <meta name="description" content="Forward out-of-sample Hyperliquid paper performance per version of the canonical SN50 strategy.">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="./strategy.css">
+  <link rel="stylesheet" href="./strategy.css?v=b9303b3a">
 </head>
 <body>
   <div class="wrap">
@@ -14,7 +14,7 @@
       <div>
         <a class="back" href="/">← synth.arbos.life</a>
         <h1>SN50 Hyperliquid Strategy Versions</h1>
-        <p class="sub">Strictly forward out-of-sample paper performance on Hyperliquid perpetuals. Each version is immutable once live.</p>
+        <p class="sub">Paper performance on Hyperliquid perpetuals. v0 is live paper trading only; v1 and v2 include a backtest before their live paper trading began on 24 Dec 2026. Each book's windows are listed below. Each version is immutable once live.</p>
       </div>
       <div class="hdr-links">
         <a class="btn" href="https://github.com/unarbos/synth/tree/main/strategy" target="_blank" rel="noopener">View strategy/ on GitHub</a>
@@ -24,7 +24,21 @@
 
     <section class="card">
       <div class="card-head">
-        <h2>Forward Cumulative Return by Version</h2>
+        <h2>Results by Time Window</h2>
+        <span class="meta">All times UTC</span>
+      </div>
+      <div class="tbl-wrap">
+        <table id="windows-table" class="windowTable">
+          <thead><tr><th>Version</th><th>Since 24 Dec (live)</th><th>Full chart window</th></tr></thead>
+          <tbody id="windows-body"><tr><td colspan="3" class="empty">Loading windows…</td></tr></tbody>
+        </table>
+      </div>
+      <p class="meta">v1 and v2 live-only results start with a separate $1,000,000 balance. Including-backtest results chain live returns onto each backtest, so dollar changes differ.</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Cumulative Return by Version</h2>
         <span id="as-of" class="meta">Loading…</span>
       </div>
       <div id="legend" class="legend"></div>
@@ -35,7 +49,7 @@
 
     <section class="card">
       <div class="card-head">
-        <h2>Version Comparison</h2>
+        <h2>Detailed Metrics by Window</h2>
         <span class="meta">Start equity: $1,000,000 · Paper only (public HL /info data)</span>
       </div>
       <div class="tbl-wrap">
@@ -43,7 +57,7 @@
           <thead>
             <tr>
               <th>Version</th>
-              <th>Live Since (UTC)</th>
+              <th>Window (UTC)</th>
               <th class="num">Net PnL</th>
               <th class="num">Return</th>
               <th class="num">Sharpe</th>
@@ -67,6 +81,6 @@
       <a href="https://github.com/unarbos/synth/blob/main/strategy/README.md" target="_blank" rel="noopener">Canonical I/O Spec &amp; Contributing</a>
     </footer>
   </div>
-  <script src="./strategy.js" defer></script>
+  <script src="./strategy.js?v=adaba994" defer></script>
 </body>
 </html>

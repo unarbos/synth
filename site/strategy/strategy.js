@@ -18,6 +18,89 @@
     return Number(v).toFixed(d);
   }
 
+  const DEFAULT_STRATEGY = "v2_tail_gated_carry";
+  function finite(v) { return typeof v === "number" && Number.isFinite(v); }
+  function stamp(value) {
+    if (value == null || value === "") return "—";
+    const d = new Date(typeof value === "number" ? value * 1000 : value);
+    if (!Number.isFinite(d.getTime())) return "—";
+    return d.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  }
+  function day(value) {
+    const d = new Date(typeof value === "number" ? value * 1000 : value);
+    return Number.isFinite(d.getTime()) ? d.getUTCDate() + " " + ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][d.getUTCMonth()] : "start";
+  }
+  function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+  }
+  function windowsFor(v) {
+    const s = v.series || {}, ts = s.t || [], rs = s.r || [];
+    const start = v.start_equity_usd || 1000000;
+    const end = s.last_t ?? ts[ts.length - 1];
+    const r = finite(s.last_r) ? s.last_r : rs[rs.length - 1];
+    const total = finite(r) ? { net_pnl: r * start, return_pct: r } : {};
+    const bw = Array.isArray(v.backtest_window_utc) ? v.backtest_window_utc : [];
+    let w;
+    if (v.source === "backtest_to_live") {
+      w = {
+        live: v.live_metrics || null, liveLabel: "Since 24 Dec (live)",
+        liveRange: stamp(v.live_since_utc) + " – " + stamp(end),
+        total, totalLabel: "Including backtest",
+        totalRange: stamp(ts[0]) + " – " + stamp(end),
+        note: "Backtest: " + stamp(bw[0] ?? ts[0]) + " – " + stamp(bw[1]) + ". Live began " + stamp(v.live_since_utc) + "."
+      };
+    } else if (v.source === "backtest") {
+      w = {
+        live: null, liveLabel: "Since 24 Dec (live)", liveRange: "",
+        total, totalLabel: "Backtest only", totalRange: stamp(bw[0] ?? ts[0]) + " – " + stamp(bw[1] ?? end), note: ""
+      };
+    } else {
+      w = {
+        live: v.comparison_live_metrics || null, liveLabel: "Since 24 Dec (live)", liveRange: "",
+        total: v.metrics && finite(v.metrics.net_pnl) && finite(v.metrics.return_pct) ? v.metrics : total, totalLabel: "Since " + day(v.live_since_utc || ts[0]) + " (live, no backtest)",
+        totalRange: stamp(v.live_since_utc || ts[0]) + " – " + stamp(end), note: "Live paper trading only."
+      };
+      if (w.live) w.liveRange = stamp(w.live.start_utc) + " – " + stamp(end);
+      else {
+        const cutoff = Date.parse("2026-12-24T19:28:25Z") / 1000;
+        if (Date.parse(v.live_since_utc) / 1000 >= cutoff) {
+          w.live = v.metrics || total;
+          w.liveRange = w.totalRange;
+        } else {
+          let base = null;
+          for (let i = 0; i < ts.length; i++) {
+            if (ts[i] + 3600 <= cutoff) base = rs[i];
+            else break;
+          }
+          if (finite(base) && finite(r) && 1 + base > 0) {
+            w.live = { net_pnl: (r - base) * start, return_pct: (1 + r) / (1 + base) - 1 };
+            w.liveRange = "Approximately " + stamp(cutoff) + " – " + stamp(end);
+          }
+        }
+      }
+    }
+    return w;
+  }
+  function windowCell(label, metric, range, note) {
+    return "<b>" + escapeHtml(label) + "</b><div>" +
+      (metric ? fmtUsd(metric.net_pnl) + " (" + fmtPct(metric.return_pct) + ")" : "Unavailable") + "</div>" +
+      '<span class="ver-desc">' + escapeHtml(range || "") + "</span>" +
+      (note ? '<span class="ver-desc">' + escapeHtml(note) + "</span>" : "");
+  }
+  function renderWindows(versions) {
+    const body = document.getElementById("windows-body");
+    if (!versions.length) {
+      body.innerHTML = '<tr><td colspan="3" class="empty">No strategy versions recorded yet.</td></tr>';
+      return;
+    }
+    body.innerHTML = versions.map(v => {
+      const w = windowsFor(v);
+      return '<tr><td><span class="ver-name">' + escapeHtml(v.version) + '</span></td><td>' +
+        windowCell(w.liveLabel, w.live, w.liveRange, "") + "</td><td>" +
+        windowCell(w.totalLabel, w.total, w.totalRange, w.note) + "</td></tr>";
+    }).join("");
+  }
+
   function renderChart(versions) {
     const svg = document.getElementById("chart");
     const legend = document.getElementById("legend");
@@ -79,7 +162,8 @@
 
       const item = document.createElement("span");
       item.className = "legend-item";
-      item.innerHTML = '<span class="swatch" style="background:' + color + '"></span>' + v.version + ' (' + fmtPct(v.metrics.return_pct) + ')';
+      const w = windowsFor(v);
+      item.innerHTML = '<span class="swatch" style="background:' + color + '"></span>' + escapeHtml(v.version) + ' · ' + escapeHtml(w.totalLabel) + ' (' + fmtPct(w.total.return_pct) + ')';
       legend.appendChild(item);
     });
   }
@@ -90,25 +174,39 @@
       tbody.innerHTML = '<tr><td colspan="11" class="empty">No strategy versions recorded yet.</td></tr>';
       return;
     }
-    tbody.innerHTML = versions.map(v => {
-      const m = v.metrics || {};
+    const rows = [];
+    versions.forEach(v => {
+      const w = windowsFor(v);
+      if (v.source === "backtest_to_live") {
+        if (v.live_metrics) rows.push({ v, m: v.live_metrics, label: w.liveLabel, range: w.liveRange });
+        const bw = v.backtest_window_utc || [];
+        rows.push({ v, m: v.metrics || {}, label: "Backtest only", range: stamp(bw[0]) + " – " + stamp(bw[1]) });
+        rows.push({ v, m: w.total, label: w.totalLabel, range: w.totalRange });
+      } else {
+        if (v.source !== "backtest" && w.live && v.comparison_live_metrics) {
+          rows.push({ v, m: w.live, label: w.liveLabel, range: w.liveRange });
+        }
+        rows.push({ v, m: v.metrics || {}, label: w.totalLabel, range: w.totalRange });
+      }
+    });
+    tbody.innerHTML = rows.map(({ v, m, label, range }) => {
       const pnlCls = (m.net_pnl || 0) >= 0 ? "pos" : "neg";
       const grossCls = (m.gross_pnl || 0) >= 0 ? "pos" : "neg";
       const fundCls = (m.funding || 0) >= 0 ? "pos" : "neg";
-      const liveDate = (v.live_since_utc || "").slice(0, 10);
+      const n = key => finite(m[key]) ? m[key] : null;
       return (
         "<tr>" +
-        '<td><span class="ver-name">' + v.version + '</span><span class="ver-desc">' + (v.name || "") + "</span></td>" +
-        "<td>" + liveDate + "</td>" +
-        '<td class="num ' + pnlCls + '">' + fmtUsd(m.net_pnl) + "</td>" +
-        '<td class="num ' + pnlCls + '">' + fmtPct(m.return_pct) + "</td>" +
-        '<td class="num">' + fmtNum(m.sharpe, 2) + "</td>" +
-        '<td class="num neg">' + fmtPct(-(m.max_dd || 0)) + "</td>" +
-        '<td class="num ' + grossCls + '">' + fmtUsd(m.gross_pnl) + "</td>" +
-        '<td class="num">' + fmtUsd(-(m.fees || 0)) + "</td>" +
-        '<td class="num ' + fundCls + '">' + fmtUsd(m.funding) + "</td>" +
+        '<td><span class="ver-name">' + escapeHtml(v.version) + '</span><span class="ver-desc">' + escapeHtml(v.name || "") + "</span></td>" +
+        '<td class="windowCell"><b>' + escapeHtml(label) + '</b><span class="ver-desc">' + escapeHtml(range) + "</span></td>" +
+        '<td class="num ' + pnlCls + '">' + fmtUsd(n("net_pnl")) + "</td>" +
+        '<td class="num ' + pnlCls + '">' + fmtPct(n("return_pct")) + "</td>" +
+        '<td class="num">' + fmtNum(n("sharpe"), 2) + "</td>" +
+        '<td class="num neg">' + fmtPct(n("max_dd") == null ? null : -m.max_dd) + "</td>" +
+        '<td class="num ' + grossCls + '">' + fmtUsd(n("gross_pnl")) + "</td>" +
+        '<td class="num">' + fmtUsd(n("fees") == null ? null : -m.fees) + "</td>" +
+        '<td class="num ' + fundCls + '">' + fmtUsd(n("funding")) + "</td>" +
         '<td class="num">' + (m.n_trades ?? "—") + "</td>" +
-        '<td><a class="code-link" href="' + v.github_url + '" target="_blank" rel="noopener">source ↗</a></td>' +
+        '<td><a class="code-link" href="' + escapeHtml(v.github_url || "") + '" target="_blank" rel="noopener">source ↗</a></td>' +
         "</tr>"
       );
     }).join("");
@@ -119,12 +217,15 @@
     .then(data => {
       const asOf = document.getElementById("as-of");
       asOf.textContent = data.data_as_of_utc ? ("Data as of " + data.data_as_of_utc) : "Awaiting first tick";
-      const versions = data.versions || [];
+      const versions = (data.versions || []).slice().sort((a, b) =>
+        (b.version === DEFAULT_STRATEGY ? 1 : 0) - (a.version === DEFAULT_STRATEGY ? 1 : 0));
+      renderWindows(versions);
       renderChart(versions);
       renderTable(versions);
     })
     .catch(() => {
       document.getElementById("as-of").textContent = "versions.json not yet published";
+      document.getElementById("windows-body").innerHTML = '<tr><td colspan="3" class="empty">Waiting for /paper/versions.json export.</td></tr>';
       document.getElementById("versions-body").innerHTML =
         '<tr><td colspan="11" class="empty">Waiting for /paper/versions.json export.</td></tr>';
     });

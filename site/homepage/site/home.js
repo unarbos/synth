@@ -153,6 +153,124 @@
     }
     return { t: outT, r: outR, last_t: outT[outT.length - 1], last_r: outR[outR.length - 1] };
   }
+  var DEFAULT_STRATEGY = "v2_tail_gated_carry";
+  var LIVE_COMPARISON_MS = Date.parse("2026-12-24T19:28:25Z");
+  function finiteNum(v) { return typeof v === "number" && isFinite(v); }
+  function signedUsd(v) {
+    if (!finiteNum(v)) return "—";
+    if (Math.round(v) === 0) return "$0";
+    return (v < 0 ? "−" : "+") + fmtUsdAbs(v);
+  }
+  function signedReturn(v) {
+    if (!finiteNum(v)) return "—";
+    return C.pct(v, 2);
+  }
+  function metricValue(m) {
+    if (!m) return "Unavailable";
+    var parts = [];
+    if (finiteNum(m.net_pnl)) parts.push(signedUsd(m.net_pnl));
+    if (finiteNum(m.return_pct)) parts.push("(" + signedReturn(m.return_pct) + ")");
+    return parts.length ? parts.join(" ") : "Unavailable";
+  }
+  function paperWindows(v) {
+    var ser = v.series || {}, ts = ser.t || [], rs = ser.r || [];
+    var start = v.start_equity_usd || 1000000;
+    var t0 = ts.length ? ts[0] * 1000 : NaN;
+    var t1 = ser.last_t != null ? ser.last_t * 1000 : (ts.length ? ts[ts.length - 1] * 1000 : NaN);
+    var end = isFinite(t1) ? fmtStampUtc(t1) : "now";
+    var lastR = finiteNum(ser.last_r) ? ser.last_r : (rs.length ? rs[rs.length - 1] : null);
+    var total = finiteNum(lastR) ? { net_pnl: lastR * start, return_pct: lastR } : null;
+    var liveMs = parseIsoMs(v.live_since_utc);
+    var bw = Array.isArray(v.backtest_window_utc) ? v.backtest_window_utc : [];
+    var bt0 = parseIsoMs(bw[0]), bt1 = parseIsoMs(bw[1]);
+    var out = { live: null, total: total, liveLabel: "Since 24 Dec (live)", totalLabel: "", liveRange: "", totalRange: "", chart: "", note: "" };
+    var range = isFinite(t0) ? fmtStampUtc(t0) + " – " + end : "";
+    if (v.source === "backtest_to_live") {
+      out.totalLabel = "Including backtest";
+      out.totalRange = range;
+      out.chart = "Including backtest";
+      out.live = v.live_metrics || null;
+      out.liveRange = isFinite(liveMs) ? fmtStampUtc(liveMs) + " – " + end : "";
+      out.note = "Backtest: " + fmtStampUtc(isFinite(bt0) ? bt0 : t0) + " – " + (isFinite(bt1) ? fmtStampUtc(bt1) : "live start") +
+        ". Live paper trading started " + (isFinite(liveMs) ? fmtStampUtc(liveMs) : "24 Dec") + ".";
+      if (!isFinite(bt0) && !isFinite(t0)) out.note = "Includes a backtest followed by live paper trading.";
+    } else if (v.source === "backtest") {
+      out.totalLabel = "Backtest only";
+      out.totalRange = isFinite(bt0) && isFinite(bt1) ? fmtStampUtc(bt0) + " – " + fmtStampUtc(bt1) : range;
+      out.chart = "Backtest only";
+      out.note = "Live paper results are not available for this book.";
+    } else {
+      var since = isFinite(liveMs) ? liveMs : t0;
+      out.totalLabel = isFinite(since) ? "Since " + fmtDayMon(since) + " (live, no backtest)" : "Live (no backtest)";
+      out.totalRange = isFinite(since) ? fmtStampUtc(since) + " – " + end : range;
+      out.chart = out.totalLabel;
+      out.note = "All results for this book are live paper trading.";
+      if (v.metrics && finiteNum(v.metrics.net_pnl) && finiteNum(v.metrics.return_pct)) out.total = v.metrics;
+      if (v.comparison_live_metrics) {
+        out.live = v.comparison_live_metrics;
+        var cm = parseIsoMs(v.comparison_live_metrics.start_utc);
+        out.liveRange = isFinite(cm) ? fmtStampUtc(cm) + " – " + end : "";
+      } else if (isFinite(since) && since >= LIVE_COMPARISON_MS) {
+        out.live = v.metrics || total;
+        out.liveRange = out.totalRange;
+      } else {
+        // Hourly points hold the last mark within each hour.
+        var base = null;
+        for (var j = 0; j < ts.length; j++) {
+          if ((ts[j] + 3600) * 1000 <= LIVE_COMPARISON_MS) base = rs[j];
+          else break;
+        }
+        if (finiteNum(base) && finiteNum(lastR) && 1 + base > 0) {
+          out.live = { net_pnl: (lastR - base) * start, return_pct: (1 + lastR) / (1 + base) - 1 };
+          out.liveRange = "Approximately " + fmtStampUtc(LIVE_COMPARISON_MS) + " – " + end;
+        }
+      }
+    }
+    return out;
+  }
+  function renderPaperWindows(root, vJson, selected) {
+    var box = document.getElementById("strategy-windows");
+    if (!box) return;
+    var versions = vJson && Array.isArray(vJson.versions) ? vJson.versions : [];
+    function el(tag, text, parent) {
+      var n = document.createElement(tag);
+      if (text != null) n.textContent = text;
+      if (parent) parent.appendChild(n);
+      return n;
+    }
+    var markupState = JSON.stringify([selected, versions.map(function (v) { return [v.version, paperWindows(v)]; })]);
+    if (box.getAttribute("data-state") === markupState) return;
+    box.setAttribute("data-state", markupState);
+    box.textContent = "";
+    if (!versions.length) { box.hidden = true; return; }
+    box.hidden = false;
+    var wrap = el("div", null, box); wrap.className = "strategyWindowsScroll";
+    var table = el("table", null, wrap);
+    el("caption", "Paper results by book and time window (UTC)", table);
+    var head = el("tr", null, el("thead", null, table));
+    ["Book", "Since 24 Dec (live)", "Full chart window"].forEach(function (name) {
+      var th = el("th", name, head); th.setAttribute("scope", "col");
+    });
+    var body = el("tbody", null, table);
+    var ordered = versions.slice().sort(function (a, b) {
+      return (b.version === DEFAULT_STRATEGY ? 1 : 0) - (a.version === DEFAULT_STRATEGY ? 1 : 0);
+    });
+    ordered.forEach(function (v) {
+      var w = paperWindows(v), tr = el("tr", null, body);
+      if (v.version === selected) tr.className = "selected";
+      var th = el("th", v.version, tr); th.setAttribute("scope", "row");
+      var live = el("td", null, tr);
+      el("b", metricValue(w.live), live);
+      el("span", w.liveRange, live).className = "strategyWindowRange";
+      var total = el("td", null, tr);
+      el("span", w.totalLabel, total).className = "strategyWindowLabel";
+      el("b", metricValue(w.total), total);
+      el("span", w.totalRange, total).className = "strategyWindowRange";
+      el("span", w.note, total).className = "strategyWindowRange";
+    });
+    el("p", "v1 and v2 live-only results are measured on a separate $1,000,000 starting balance. The including-backtest chart chains live returns onto each backtest, so dollar changes differ.", box);
+  }
+
   function buildPaperVersionSpec(eqJson, verJson, verId) {
     var versions = (verJson && Array.isArray(verJson.versions)) ? verJson.versions : [];
     var chosen = null, i;
@@ -196,12 +314,19 @@
       id: "paper", kind: "line", dec: 2, fmt: "usd", startEquity: start,
       lines: lines, xEnd: t1, refs: [{ v: 0, cls: "z" }], cmp: cmp,
       num: pnl(lastR), ret: lastR,
-      cap: chosen.version + " · Paper trading: simulated fills, no real orders. " + fmtUsdAbs(start) + " starting balance, since " + fmtStampUtc(t0),
+      cap: chosen.version + " · " + paperWindows(chosen).chart + " · " + paperWindows(chosen).totalRange + ". Paper trading: simulated fills, no real orders." ,
       axis: [fmtDayMon(t0), fmtStampUtc(t1)],
-      label: "Paper trading P&L (" + chosen.version + ") on a " + fmtUsdAbs(start) + " simulated account",
+      label: "Paper trading P&L (" + chosen.version + ", " + paperWindows(chosen).chart + ") on a " + fmtUsdAbs(start) + " simulated account",
       generated: gen, asof: asof, maxAgeMin: 30,
       versionId: chosen.version
     };
+  }
+
+  function vSourceLabel(v) {
+    if (v.source === "backtest_to_live") return "Including backtest + live";
+    if (v.source === "backtest") return "Backtest only";
+    var ms = parseIsoMs(v.live_since_utc);
+    return isFinite(ms) ? "Live since " + fmtDayMon(ms) : "Live";
   }
 
   function derive(kind, series, j) {
@@ -278,22 +403,28 @@
         else show(el, root, S, v);
       })(s0);
     }
-    var paperEqData = null, paperVerData = null, selectedVersion = "v0_baseline";
+    var paperEqData = null, paperVerData = null, selectedVersion = DEFAULT_STRATEGY;
+    var versionInitialized = false;
     var verPicker = isPaper ? document.getElementById("strategy-version") : null;
     var verCodeLink = isPaper ? document.getElementById("strategy-code-link") : null;
     function syncVersionControls(vJson) {
       if (!verPicker || !vJson || !Array.isArray(vJson.versions) || !vJson.versions.length) return;
-      var cur = verPicker.value || selectedVersion;
+      var cur = versionInitialized ? selectedVersion : DEFAULT_STRATEGY;
       var ids = vJson.versions.map(function (v) { return v.version; });
-      if (ids.indexOf(cur) < 0) cur = ids[0];
+      if (ids.indexOf(cur) < 0) cur = ids.indexOf(DEFAULT_STRATEGY) >= 0 ? DEFAULT_STRATEGY : ids[0];
+      versionInitialized = true;
       selectedVersion = cur;
-      var existing = Array.prototype.map.call(verPicker.options, function (o) { return o.value; });
-      if (JSON.stringify(existing) !== JSON.stringify(ids)) {
+      var existing = Array.prototype.map.call(verPicker.options, function (o) { return [o.value, o.textContent]; });
+      var choices = vJson.versions.map(function (v) {
+        var name = (v.name || "").split(" (Backtest")[0];
+        return [v.version, v.version + (name ? (" — " + name) : "") + " · " + vSourceLabel(v)];
+      });
+      if (JSON.stringify(existing) !== JSON.stringify(choices)) {
         verPicker.textContent = "";
-        vJson.versions.forEach(function (v) {
+        choices.forEach(function (choice) {
           var opt = document.createElement("option");
-          opt.value = v.version;
-          opt.textContent = v.version + (v.name ? (" — " + v.name) : "");
+          opt.value = choice[0];
+          opt.textContent = choice[1];
           verPicker.appendChild(opt);
         });
       }
@@ -314,7 +445,9 @@
     if (verPicker) {
       verPicker.addEventListener("change", function () {
         selectedVersion = verPicker.value;
+        versionInitialized = true;
         updateCodeLink(paperVerData, selectedVersion);
+        renderPaperWindows(root, paperVerData, selectedVersion);
         var next = buildPaperVersionSpec(paperEqData, paperVerData, selectedVersion);
         if (!next) return;
         S = next;
@@ -337,10 +470,11 @@
           var eqJ = res[0], verJ = res[1];
           if (!eqJ && !verJ) throw 0;
           if (eqJ) paperEqData = eqJ;
-          if (verJ) { paperVerData = verJ; syncVersionControls(verJ); }
+          if (verJ) { paperVerData = verJ; syncVersionControls(verJ); renderPaperWindows(root, verJ, selectedVersion); }
           var N = buildPaperVersionSpec(paperEqData, paperVerData, selectedVersion);
           if (!N || !isFinite(N.generated)) throw 0;
-          var nsig = JSON.stringify([N.versionId || "", N.num, N.lines[0].y.length, N.asof]);
+          if (!N.versionId) N.cap = "Miner ensemble · live paper fallback, strategy version data unavailable. " + N.cap;
+          var nsig = JSON.stringify([N.versionId || "", N.num, N.lines[0].y.length, N.asof, N.cap]);
           if (nsig !== sig) { sig = nsig; S = N; paint(root, N); setNumber(N.num); }
           var fresh = (Date.now() - N.generated) < N.maxAgeMin * 60000;
           if (fresh && live) { live.classList.add("on"); live.title = "Data as of " + new Date(N.asof).toISOString().slice(0, 16).replace("T", " ") + " UTC"; }
