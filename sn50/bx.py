@@ -44,6 +44,7 @@ def launch_block_included(block_start, ledger_start, block_s=None):
     return int(block_start) + int(BLOCK_S if block_s is None else block_s) > ledger_start
 
 WIN_S = 3 * 86400       # trailing window and D1 window
+PAY_LAG_S = {"1h": 2 * 3600, "24h_crypto": 26 * 3600, "24h_eq": 26 * 3600}   # 2.27: block end -> matured; = bx_shadow.MATURE_S
 FIT_S = 3 * 86400       # blend fitted on the prior 3 days (strictly before the block)
 PUB_LAG_S = 24 * 3600   # round T's forecasts enter H at row T + 24 h; must equal sn50.config.PUB_LAG_S (publisher never releases earlier)
 RAMP_S = 9.1 * 86400
@@ -202,12 +203,25 @@ def debt_at(reg: Registration, credits: dict, tau: float, pot=None, debt_from=No
     return D
 
 
-def bx_weights(regs: dict, credits: dict, now: float, pot_3d=None, pot=None, debt_from=None, d0_from=None, presence=None):
+def pay_window_start(credits: dict, now: float, pot=None, matured_window=False):
+    """First block of the trailing pay window. 2.27 (matured_window): the pot's last six matured 12 h blocks.
+    Otherwise the clock window: the running block and the five before it (preview / pre-matured-only fallback)."""
+    end = (now // BLOCK_S) * BLOCK_S
+    if matured_window:
+        if pot in PAY_LAG_S:
+            end = ((now - BLOCK_S - PAY_LAG_S[pot]) // BLOCK_S) * BLOCK_S
+        elif credits:
+            end = max(credits)
+    return end - (WIN_S // BLOCK_S - 1) * BLOCK_S
+
+
+def bx_weights(regs: dict, credits: dict, now: float, pot_3d=None, pot=None, debt_from=None, d0_from=None, presence=None,
+               matured_window=False):
     """regs: {key: Registration} currently registered. Returns (weights {key: w}, detail, P tao/nat).
     The weights sum to 1 when some registration has ramp * max(0, v) > 0, else they are all 0 (the pot is unpaid this
     epoch: see PotCarry). There is no fallback branch: nobody is paid from a pot in which nobody earned net value.
     presence (2.9): {key: share of the pot's trailing-window rounds answered}; None = the 2.5 keep-alive (trail > 0 only)."""
-    tau_block = (now // BLOCK_S) * BLOCK_S - (WIN_S // BLOCK_S - 1) * BLOCK_S   # first block of the trailing window
+    tau_block = pay_window_start(credits, now, pot, matured_window)   # first block of the trailing window
     keys = list(regs)
     n = len(keys)
     if n == 0:
@@ -349,7 +363,8 @@ def to_uid_vector(weights: dict, regs: dict, n_uids=256, sink=0.0, sink_uid=None
 
 
 def pooled_weights(regs: dict, credits_by_pot: dict, now: float, pot_3d: float, carry: dict = None, dt_blocks: float = None,
-                   mode: str = None, debt_from: float = None, d0_from: float = None, presence: dict = None):
+                   mode: str = None, debt_from: float = None, d0_from: float = None, presence: dict = None,
+                   matured_window: bool = False):
     """Pot-share-weighted BX weights. credits_by_pot: {pot: {block_start: {key: nats}}}.
     A pot pays only registrations with ramp * max(0, v) > 0 (bx_weights; no fallback branches). What happens to the
     share of a pot with no such registration depends on mode (default: carry mode, else UNPAID_MODE):
@@ -364,7 +379,8 @@ def pooled_weights(regs: dict, credits_by_pot: dict, now: float, pot_3d: float, 
     out = {k: 0.0 for k in regs}; dets, Ps = {}, {}; res = {}
     for p, share in POTS.items():
         w, det, P = bx_weights(regs, credits_by_pot.get(p, {}), now, pot_3d=pot_3d * share, pot=p, debt_from=debt_from,
-                                 d0_from=d0_from, presence=None if presence is None else presence.get(p, {}))
+                                 d0_from=d0_from, presence=None if presence is None else presence.get(p, {}),
+                                 matured_window=matured_window)
         res[p] = (w, sum(w.values()) > 0); dets[p] = det; Ps[p] = P
     earners = [p for p in POTS if res[p][1]]
     info = {"pots": {}, "sink": 0.0, "mode": mode, "all_pots_empty": not earners}

@@ -196,13 +196,15 @@ def pool_cluster_credits(credits: dict, clusters: list, claims: dict = None) -> 
     return out
 
 
-def member_claims(regs: dict, credits: dict, members, now: float, pot=None, debt_from=None, d0_from=None) -> dict:
+def member_claims(regs: dict, credits: dict, members, now: float, pot=None, debt_from=None, d0_from=None,
+                  matured_window=False) -> dict:
     """Positive individual claim of each member on its own (unpooled) history: max(0, D + trail) if its ramp is > 0."""
     from sn50 import bx
     sub = {k: regs[k] for k in members if k in regs}
     if not sub:
         return {}
-    _, det, _ = bx.bx_weights(sub, credits, now, pot=pot, debt_from=debt_from, d0_from=d0_from)
+    _, det, _ = bx.bx_weights(sub, credits, now, pot=pot, debt_from=debt_from, d0_from=d0_from,
+                              matured_window=matured_window)
     return {k: (max(0.0, float(d["v"])) if float(d["ramp"]) > 0.0 else 0.0) for k, d in det.items()}
 
 
@@ -389,7 +391,7 @@ def _jsonable(k):
 
 
 def apply_pay_time(con, credits_by_pot: dict, regs: dict, now: float, hk2key: dict, pot_comp: dict, pot_assets: dict,
-                   debt_from=None, d0_from=None):
+                   debt_from=None, d0_from=None, matured_window=False):
     """Pay-time copy of credits_by_pot with shifted-copy clusters pooled, plus a report
     {"rule", "clusters": {pot: [[key, ...]]}, "shares": {pot: [[share, ...]]}, "errors": {pot: str}}.
     A pot whose clustering fails is paid unpooled and its error is listed (never silent).
@@ -401,7 +403,8 @@ def apply_pay_time(con, credits_by_pot: dict, regs: dict, now: float, hk2key: di
             clusters = pot_clusters(con, pot, pot_comp[pot], pot_assets[pot], sorted(credits), hk2key, regs=regs)
             claims = {}
             for g in clusters:
-                claims.update(member_claims(regs, credits, g, now, pot=pot, debt_from=debt_from, d0_from=d0_from))
+                claims.update(member_claims(regs, credits, g, now, pot=pot, debt_from=debt_from, d0_from=d0_from,
+                                            matured_window=matured_window))
             out[pot] = pool_cluster_credits(credits, clusters, claims) if clusters else credits
             report["clusters"][pot] = [[_jsonable(k) for k in g] for g in clusters]
             shares = []

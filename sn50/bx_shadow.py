@@ -809,14 +809,16 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
     straddle = {"rule": bx_straddle.RULE_VERSION, "clusters": {}, "shares": {}, "errors": {}}
     try:
         credits, straddle = bx_straddle.apply_pay_time(con, credits, regs, now, led.hk2key, POT_COMP, POT_ASSETS,
-                                                       debt_from=NO_DEBT_BEFORE, d0_from=NO_ENTRY_DEBT_BEFORE)
+                                                       debt_from=NO_DEBT_BEFORE, d0_from=NO_ENTRY_DEBT_BEFORE,
+                                                       matured_window=matured_only)
     except Exception as e:
         traceback.print_exc()
         straddle["errors"]["*"] = f"{type(e).__name__}: {e}"[:500]
     reprice = json.loads(meta(con, "d0_reprice_v24") or "null")
     if mode == "launch" and reprice is None and T_reg:
         # 2.4 one-time entry debt reprice with this epoch's 2.0 P (no carry passed: no state changes in this pass)
-        _, _, P2, _ = bx.pooled_weights(regs, credits, now, pot_3d=POT_3D, debt_from=NO_DEBT_BEFORE, d0_from=NO_ENTRY_DEBT_BEFORE)
+        _, _, P2, _ = bx.pooled_weights(regs, credits, now, pot_3d=POT_3D, debt_from=NO_DEBT_BEFORE, d0_from=NO_ENTRY_DEBT_BEFORE,
+                                        matured_window=matured_only)
         rep = bx.reprice_entry_debt(regs, P2, T_reg, REPRICE_D0_FROM, now)
         for k, (_, new) in rep.items():
             con.execute("UPDATE regs SET d0=? WHERE key=?", (json.dumps(new), json.dumps(list(k))))
@@ -831,7 +833,8 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
     dt_blocks = min(2 * EPOCH_EVERY, now - st["last"]) / bx.BLOCK_S if st.get("last") else EPOCH_EVERY / bx.BLOCK_S
     presence = answer_presence(con, led, regs, now) if mode == "launch" else None   # 2.9 keep-alive for full answerers
     w, dets, Ps, pinfo = bx.pooled_weights(regs, credits, now, pot_3d=POT_3D, carry=carry, dt_blocks=dt_blocks,
-                                         debt_from=NO_DEBT_BEFORE, d0_from=NO_ENTRY_DEBT_BEFORE, presence=presence)
+                                         debt_from=NO_DEBT_BEFORE, d0_from=NO_ENTRY_DEBT_BEFORE, presence=presence,
+                                         matured_window=matured_only)
     ka_info = {p: dict(trail=sum(1 for r in d.values() if r.get("keepalive") == "trail"),
                        answered=sum(1 for r in d.values() if r.get("keepalive") == "answered"),
                        share=round(min(bx.DUST, bx.KEEPALIVE_MAX * sum(1 for r in d.values() if r.get("keepalive"))), 6)) for p, d in dets.items()}
