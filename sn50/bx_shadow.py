@@ -273,9 +273,29 @@ HL_COIN = {"HYPE": "@107", "XAU": "xyz:GOLD", "NVDAX": "xyz:NVDA", "TSLAX": "xyz
 def utc(t): return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+DB_BUSY_TIMEOUT_S = 60
+SYNC_PRICES_ATTEMPTS = 2
+
+
+def db_locked(e):
+    if not isinstance(e, sqlite3.OperationalError):
+        return False
+    code = getattr(e, "sqlite_errorcode", None)
+    if code is not None and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return True
+    s = str(e).lower()
+    return "database is locked" in s or "database table is locked" in s or "database schema is locked" in s
+
+
+def rollback_pending(con):
+    """Discard only uncommitted writes, releasing the writer lock before waiting or retrying."""
+    con.rollback()
+
+
 def db():
     BX_DIR.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(BX_DIR / "bx.sqlite")
+    con = sqlite3.connect(BX_DIR / "bx.sqlite", timeout=DB_BUSY_TIMEOUT_S)
+    con.execute(f"PRAGMA busy_timeout = {int(DB_BUSY_TIMEOUT_S * 1000)}")   # journal mode is changed only by an explicit migration
     con.executescript("""
     CREATE TABLE IF NOT EXISTS rounds(asset TEXT, T INTEGER, uid INTEGER, hotkey TEXT, mu REAL, PRIMARY KEY(asset, T, uid));
     CREATE TABLE IF NOT EXISTS px(asset TEXT, minute INTEGER, price REAL, PRIMARY KEY(asset, minute));
@@ -297,8 +317,10 @@ def db():
                    ("pblocks_wide", "seed TEXT"), ("pblocks_wide", "matured INTEGER")):
         try:
             con.execute(f"ALTER TABLE {t} ADD COLUMN {col}")
-        except sqlite3.OperationalError:
-            pass                                   # column exists
+        except sqlite3.OperationalError as e:
+            if "duplicate column name" not in str(e).lower():
+                con.close()
+                raise
     return con
 
 
@@ -370,6 +392,8 @@ def extract_spool(con, comp, max_rounds=400):
                     con.execute("INSERT OR REPLACE INTO ens VALUES(?,?,?,?,?,?,?,?)",
                                 (comp, a, T, int(m["uid"]), hk, int(c[0].sum()), c.tobytes(), "spool")); k += 1
                 except Exception as e:
+                    if db_locked(e):
+                        raise
                     print(f"{utc(time.time())} extract {comp} {a} {T} {hk[:8]}: {type(e).__name__}: {e}", flush=True)
             con.execute("INSERT OR REPLACE INTO rmeta VALUES(?,?,?,?,?)", (comp, a, T, sig, f"ok:{k}")); n_done += 1
     con.commit(); return n_done
@@ -403,14 +427,31 @@ def sync_rounds(con):
 
 
 def sync_prices(con):
-    last = int(meta(con, "px_rowid") or 0)
-    src = sqlite3.connect(f"file:{SCORES_DB}?mode=ro", uri=True, timeout=30)
-    rows = src.execute("SELECT rowid, asset, grid_ts, price FROM prices WHERE rowid > ? AND competition IN ('1h', '24h') AND price IS NOT NULL",
-                       (last,)).fetchall()
-    mx = src.execute("SELECT MAX(rowid) FROM prices").fetchone()[0] or last
-    src.close()
-    con.executemany("INSERT OR IGNORE INTO px VALUES(?,?,?)", [(a, g // 60, p) for _, a, g, p in rows])
-    meta(con, "px_rowid", mx); con.commit(); return len(rows)
+    """Copy scored prices and advance px_rowid atomically. A locked attempt is rolled back and re-read from the
+    committed cursor. If every attempt is locked, raise so the main loop retries later without advancing its timers."""
+    for attempt in range(SYNC_PRICES_ATTEMPTS):
+        src = None
+        try:
+            last = int(meta(con, "px_rowid") or 0)
+            src = sqlite3.connect(f"file:{SCORES_DB}?mode=ro", uri=True, timeout=30)
+            rows = src.execute("SELECT rowid, asset, grid_ts, price FROM prices WHERE rowid > ? AND competition IN ('1h', '24h') AND price IS NOT NULL",
+                               (last,)).fetchall()
+            mx = src.execute("SELECT MAX(rowid) FROM prices").fetchone()[0] or last
+            src.close(); src = None
+            con.executemany("INSERT OR IGNORE INTO px VALUES(?,?,?)", [(a, g // 60, p) for _, a, g, p in rows])
+            meta(con, "px_rowid", mx); con.commit(); return len(rows)
+        except Exception as e:
+            rollback_pending(con)
+            if not db_locked(e):
+                raise
+            print(f"{utc(time.time())} sync prices: {type(e).__name__}: {e}; rolled back "
+                  f"(attempt {attempt + 1}/{SYNC_PRICES_ATTEMPTS})", flush=True)
+            if attempt + 1 == SYNC_PRICES_ATTEMPTS:
+                raise
+        finally:
+            if src is not None:
+                src.close()
+        time.sleep(2 * (attempt + 1))
 
 
 def sync_hl_1m(con, now=None, back_s=4 * 86400):
@@ -812,6 +853,8 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
                                                        debt_from=NO_DEBT_BEFORE, d0_from=NO_ENTRY_DEBT_BEFORE,
                                                        matured_window=matured_only)
     except Exception as e:
+        if db_locked(e):
+            raise
         traceback.print_exc()
         straddle["errors"]["*"] = f"{type(e).__name__}: {e}"[:500]
     reprice = json.loads(meta(con, "d0_reprice_v24") or "null")
@@ -886,8 +929,18 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
         try:
             latest["shadow"] = {k: v for k, v in shadow_outputs(con, led, now, regs, credits, mode, seeds).items()
                                 if k in ("sink_gate_live", "sink_gate_wide", "wide_seconds")}
-        except Exception:
+        except Exception as e:
+            # The payout is already committed and published. Retry only the shadow work, never the payout.
             traceback.print_exc()
+            rollback_pending(con)
+            if db_locked(e):
+                try:
+                    time.sleep(2)
+                    latest["shadow"] = {k: v for k, v in shadow_outputs(con, led, now, regs, credits, mode, seeds).items()
+                                        if k in ("sink_gate_live", "sink_gate_wide", "wide_seconds")}
+                except Exception:
+                    traceback.print_exc()
+                    rollback_pending(con)
     return latest
 
 
@@ -913,7 +966,11 @@ def main():
             if now - last["sync"] >= SYNC_EVERY:
                 npx = sync_prices(con)
                 try: npx += sync_hl_1m(con, now)
-                except Exception: traceback.print_exc()
+                except Exception as e:
+                    rollback_pending(con)
+                    if db_locked(e):
+                        raise
+                    traceback.print_exc()
                 nx = {c: extract_spool(con, c) for c in ("1h", "24h")}
                 nr = sync_rounds(con)
                 rb, price = chain_reads()
@@ -934,8 +991,24 @@ def main():
                     seeds.close()
                 top = list(L["weights_by_uid"].items())[:5]
                 print(f"{utc(now)} epoch {L['mode']} {time.time() - t:.1f}s blocks {L['blocks']} top {top}", flush=True)
-        except Exception:
+        except Exception as e:
             traceback.print_exc()
+            # Release any transaction left by a failed write or commit. Timers that did not complete stay unchanged,
+            # so the next iteration repeats that step from committed data. Earlier committed steps are preserved.
+            rollback_pending(con)
+            while True:
+                try:
+                    led = Ledger(con)
+                    break
+                except sqlite3.OperationalError as reload_error:
+                    rollback_pending(con)
+                    if not db_locked(reload_error):
+                        raise
+                    print(f"{utc(time.time())} database locked while reloading registrations; retrying in 30s", flush=True)
+                    time.sleep(30)
+            if db_locked(e):
+                print(f"{utc(time.time())} database locked; rolled back pending writes, reloaded registrations, "
+                      "retrying in 30s", flush=True)
         time.sleep(30)
 
 
