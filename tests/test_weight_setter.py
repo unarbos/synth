@@ -251,6 +251,7 @@ def _bx_launch_doc(weights, at="2026-11-26T17:50:00Z", chain_block=1000, **extra
         "ledger_start_utc": "2026-11-27T00:00:00Z",
         "P_tao_per_nat_by_pot": {"1h": 1.0},
         "weights_by_uid": weights,
+        "hotkeys_by_uid": {u: META[int(u)] for u in weights if int(u) in META},
         "epochs_since_mode": 2,
     }
     doc.update(extra)
@@ -268,7 +269,8 @@ def test_preview_vector_burns_even_if_weights_present(capsys):
     assert det["epoch_id"] and det["epoch_id"].startswith("preview:")
     assert "ALERT" in capsys.readouterr().out
     # A prior last-good must not be paid out during preview either.
-    last = {"at_utc": "2026-11-26T16:00:00Z", "source": "bx_latest", "weights": {"8": 1.0}}
+    last = {"at_utc": "2026-11-26T16:00:00Z", "source_at_utc": "2026-11-26T16:00:00Z",
+                "source": "bx_latest", "weights": {"8": 1.0}, "hotkeys_by_uid": {"8": META[8]}}
     vec2, det2 = S.build_payload(doc, META, NOW, TEMPO, head=1005, last_good=last)
     assert vec2 == {0: 1.0} and det2["source"] == "burn_fallback_preview"
 
@@ -295,7 +297,8 @@ def test_legacy_dry_run_file_is_ignored(capsys):
     err = capsys.readouterr().out
     assert "ALERT" in err and "dry-run" in err
     # If we already have a live last-good, use that instead of the dry-run file.
-    last = {"at_utc": "2026-11-26T16:00:00Z", "source": "bx_latest", "weights": {"8": 1.0}}
+    last = {"at_utc": "2026-11-26T16:00:00Z", "source_at_utc": "2026-11-26T16:00:00Z",
+                "source": "bx_latest", "weights": {"8": 1.0}, "hotkeys_by_uid": {"8": META[8]}}
     vec2, det2 = S.build_payload(doc, META, NOW, TEMPO, head=1005, last_good=last)
     assert vec2 == {8: 1.0} and det2["source"] == "last_good" and det2["used_last_good"]
 
@@ -318,7 +321,8 @@ def test_synthetic_final_bx_vector_normalizes_and_is_accepted():
 
 def test_stale_launch_vector_falls_back_to_last_good_or_burn(capsys):
     doc = _bx_launch_doc({"3": 1.0}, at="2026-11-26T12:00:00Z", chain_block=1)
-    last = {"at_utc": "2026-11-26T16:00:00Z", "source": "bx_latest", "weights": {"8": 1.0}}
+    last = {"at_utc": "2026-11-26T16:00:00Z", "source_at_utc": "2026-11-26T16:00:00Z",
+                "source": "bx_latest", "weights": {"8": 1.0}, "hotkeys_by_uid": {"8": META[8]}}
     vec, det = S.build_payload(doc, META, NOW, TEMPO, head=10_000, last_good=last)
     assert det["stale"] and det["used_last_good"] and det["source"] == "last_good"
     assert vec == {8: 1.0}

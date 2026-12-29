@@ -844,6 +844,16 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
     vec = {}
     for k, x in w.items():
         vec[str(regs[k].uid)] = vec.get(str(regs[k].uid), 0.0) + x
+    # Bind each paid UID to the registration from which its payout was calculated.
+    recipients = {}
+    for k, x in w.items():
+        if x > 0:
+            recipients.setdefault(str(regs[k].uid), []).append(regs[k])
+    hotkeys_by_uid = {
+        u: str(rs[0].hotkeys[-1])
+        for u, rs in recipients.items()
+        if len(rs) == 1 and rs[0].hotkeys
+    }
     head = None
     try: head = json.loads((pathlib.Path("/srv/sn50/state/chain_head.json")).read_text()).get("block")
     except Exception: pass
@@ -855,6 +865,7 @@ def epoch(con, led, now, T_reg, seeds=None, shadow=True):
     latest = dict(at_utc=utc(now), mode=mode, dry_run=True, never_sets_weights=True, chain_block=head, P_tao_per_nat_by_pot=Ps,
                   T_reg_tao=T_reg, d0_cap_nats=bx.D0_CAP, pots=bx.POTS, n_registrations=len(regs),
                   weights_by_uid=dict(sorted(((u, x) for u, x in vec.items() if x > 0), key=lambda kv: -kv[1])),
+                  hotkeys_by_uid=hotkeys_by_uid,
                   unallocated_share=pinfo["sink"], unpaid_mode=bx.UNPAID_MODE, spread_w_blocks=bx.SPREAD_W_BLOCKS,
                   pot_status={p: {k: v for k, v in d.items() if k != "carry"} for p, d in pinfo["pots"].items()},
                   all_pots_empty=pinfo["all_pots_empty"], all_pots_empty_epochs=st["all_empty"], epochs_since_mode=st["epochs"],

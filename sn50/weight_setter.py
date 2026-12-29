@@ -46,6 +46,9 @@ WALLET_HOTKEY = os.environ.get("SETTER_WALLET_HOTKEY", "default")
 WALLET_PATH = os.environ.get("SETTER_WALLET_PATH", "")
 SUBMIT_OFFSET = int(os.environ.get("SETTER_OFFSET", str(getattr(C, "WEIGHT_BLOCK_OFFSET", 300))))
 STALE_TEMPOS = float(os.environ.get("SETTER_STALE_TEMPOS", "2"))
+# Saved weights expire this many tempos after the ORIGINAL source vector was computed.
+FALLBACK_MAX_TEMPOS = float(os.environ.get("SETTER_FALLBACK_MAX_TEMPOS", "4"))
+CLOCK_SKEW_S = 300
 BLOCK_TIME_S = float(os.environ.get("SETTER_BLOCK_TIME_S", "12"))
 POLL_S = float(os.environ.get("SETTER_POLL_S", "15"))
 # epoch (default): submit in the offset window once per tempo.
@@ -126,8 +129,14 @@ def parse_latest(doc):
     extra = doc.get("hotkeys_by_uid") or {}
     if isinstance(extra, dict):
         for k, v in extra.items():
+            uid = int(k)
             if v:
-                hotkeys[int(k)] = str(v)
+                if uid in hotkeys and hotkeys[uid] != str(v):
+                    hotkeys.pop(uid)
+                else:
+                    hotkeys[uid] = str(v)
+            else:
+                hotkeys.pop(uid, None)
     return at, weights, hotkeys, chain_block
 
 
@@ -256,6 +265,29 @@ def filter_vector(weights, recorded_hotkeys, meta_hotkeys):
             continue
         kept[uid] = kept.get(uid, 0.0) + w
     return kept, dropped
+
+
+def verified_filter(weights, recorded_hotkeys, meta_hotkeys, strict):
+    """Filter a vector; strict vectors must name the intended hotkey of every paid UID."""
+    kept, dropped = filter_vector(weights, recorded_hotkeys, meta_hotkeys)
+    if strict:
+        for uid in list(kept):
+            if not recorded_hotkeys.get(uid):
+                del kept[uid]
+                dropped.append((uid, "missing_hotkey"))
+    return kept, dropped
+
+
+def source_expired(at, chain_block, now, tempo, head, n_tempos, block_time_s=BLOCK_TIME_S, strict=True):
+    if strict and at is None:
+        return True
+    if at is not None and (at - now).total_seconds() > CLOCK_SKEW_S:
+        return True
+    if chain_block is not None and head is not None and chain_block > head:
+        # A small difference can occur because the setter reads the file after reading the chain head.
+        if chain_block - head > 5:
+            return True
+    return is_stale(at, now, tempo, block_time_s, n_tempos, chain_block, head)
 
 
 def apply_empty_fallback(kept, burn_uid=BURN_UID):
@@ -412,15 +444,57 @@ def atomic_write(path, obj):
     C.atomic_write(path, json.dumps(obj, indent=2, sort_keys=True).encode())
 
 
-def _fallback_last_good_or_burn(last_good, burn_uid, reason):
+def saved_has_recipient_bindings(last_good):
+    # True once the 2.26 setter has saved a vector from a producer that publishes hotkeys.
+    return bool(isinstance(last_good, dict) and "hotkeys_by_uid" in last_good
+                and not last_good.get("legacy_transition"))
+
+
+def _fallback_last_good_or_burn(last_good, burn_uid, reason, *, meta_hotkeys=None, now=None,
+                                tempo=None, head=None, block_time_s=BLOCK_TIME_S, strict=False,
+                                legacy_transition=False):
+    info = {"dropped": [], "hotkeys": {}, "source_at": None, "source_block": None}
     if last_good_is_live(last_good):
         vec = {int(k): float(v) for k, v in last_good["weights"].items() if float(v) > 0}
-        return vec, "last_good", True, False, reason
-    return {int(burn_uid): 1.0}, f"burn_fallback_{reason}", False, True, reason
+        raw_h = last_good.get("hotkeys_by_uid") or {}
+        saved_h = {int(k): str(v) for k, v in raw_h.items() if v} if isinstance(raw_h, dict) else {}
+        strict = strict or last_good.get("source") == "bx_latest" or "hotkeys_by_uid" in last_good
+        if legacy_transition:
+            strict = False
+        saved_at = parse_iso(last_good.get("source_at_utc"))
+        if legacy_transition and saved_at is None:
+            # Pre-2.26 saved vectors recorded only when the setter saved them.
+            saved_at = parse_iso(last_good.get("at_utc"))
+        saved_block = last_good.get("source_chain_block")
+        try:
+            saved_block = int(saved_block) if saved_block is not None else None
+        except (TypeError, ValueError):
+            saved_block = None
+            if strict:
+                saved_at = None
+        info["source_at"] = saved_at
+        info["source_block"] = saved_block
+        expired = False
+        if strict or legacy_transition or saved_at is not None or saved_block is not None:
+            expired = source_expired(saved_at, saved_block, now, tempo, head, FALLBACK_MAX_TEMPOS,
+                                     block_time_s, strict=strict or legacy_transition)
+        if expired:
+            log("saved weight vector has expired or has no original timestamp; not reusing it", alert=True)
+            return {int(burn_uid): 1.0}, "burn_fallback_expired", False, True, reason, info
+        kept, dropped = verified_filter(vec, saved_h, meta_hotkeys or {}, strict)
+        info["dropped"] = dropped
+        info["hotkeys"] = {u: saved_h[u] for u in kept if u in saved_h}
+        if kept:
+            return kept, "last_good", True, False, reason, info
+        if strict:
+            log("no saved weight has a verified current recipient; not reusing saved vector", alert=True)
+        return {int(burn_uid): 1.0}, f"burn_fallback_{reason}", False, True, reason, info
+    return {int(burn_uid): 1.0}, f"burn_fallback_{reason}", False, True, reason, info
 
 
 def build_payload(latest_doc, meta_hotkeys, now, tempo, head, last_good, burn_uid=BURN_UID,
-                  stale_tempos=STALE_TEMPOS, block_time_s=BLOCK_TIME_S, jump_l1_limit=None):
+                  stale_tempos=STALE_TEMPOS, block_time_s=BLOCK_TIME_S, jump_l1_limit=None,
+                  require_hotkeys=False):
     """Build the logical weight dict to emit, plus a detail record (no chain writes).
 
     Accepts only a final (non-preview) BX live vector from latest.json, or a
@@ -439,11 +513,36 @@ def build_payload(latest_doc, meta_hotkeys, now, tempo, head, last_good, burn_ui
     refuse_reason = None
     jump = None
     jump_limit = JUMP_L1 if jump_l1_limit is None else jump_l1_limit
+    strict = require_hotkeys or is_bx_shadow_doc(doc) or (
+        isinstance(doc, dict) and "hotkeys_by_uid" in doc and kind == "ok")
+    # Rollout compatibility: accept a pre-2.26 file only until the setter has saved a bound vector.
+    # A present but empty or partial mapping is not a legacy file.
+    legacy_transition = bool(
+        strict and kind == "ok" and isinstance(doc, dict)
+        and "hotkeys_by_uid" not in doc and not hotkeys
+        and not saved_has_recipient_bindings(last_good))
+    if legacy_transition:
+        strict = False
+    if (strict or legacy_transition) and not stale:
+        stale = source_expired(at, chain_block, now, tempo, head, stale_tempos, block_time_s, strict=True)
+    recipients = {}
+    source_at, source_block = at, chain_block
+
+    def fallback(reason):
+        nonlocal dropped, recipients, source_at, source_block
+        v, src, used, burn, why, info = _fallback_last_good_or_burn(
+            last_good, burn_uid, reason, meta_hotkeys=meta_hotkeys, now=now, tempo=tempo,
+            head=head, block_time_s=block_time_s, strict=strict, legacy_transition=legacy_transition)
+        dropped = dropped + info["dropped"]
+        recipients = info["hotkeys"]
+        source_at, source_block = info["source_at"], info["source_block"]
+        return v, src, used, burn, why
 
     if kind == "legacy_dry_run":
         refuse_reason = "legacy_dry_run"
-        vec, source, used_last_good, used_burn, _ = _fallback_last_good_or_burn(
-            last_good, burn_uid, "dry_run")
+        strict = require_hotkeys or (bool(last_good) and (
+            last_good.get("source") == "bx_latest" or "hotkeys_by_uid" in last_good))
+        vec, source, used_last_good, used_burn, _ = fallback("dry_run")
         log("refusing a dry-run scorer file (not the BX live vector); "
             + ("re-emitting last good vector" if used_last_good
                else f"emitting 100% to burn UID {burn_uid}"),
@@ -458,17 +557,21 @@ def build_payload(latest_doc, meta_hotkeys, now, tempo, head, last_good, burn_ui
         log(f"BX latest.json is preview (mode=preview, ledger not live); "
             f"emitting 100% to burn UID {burn_uid}", alert=True)
     elif stale:
-        vec, source, used_last_good, used_burn, _ = _fallback_last_good_or_burn(
-            last_good, burn_uid, "stale")
+        vec, source, used_last_good, used_burn, _ = fallback("stale")
         if used_last_good:
             log(f"latest.json is stale (at={at and at.strftime('%Y-%m-%dT%H:%M:%SZ')}, "
                 f"chain_block={chain_block}, head={head}); re-emitting last good vector "
                 f"({len(vec)} uids) from {last_good.get('at_utc')}", alert=True)
         else:
-            log("latest.json is stale and no last-good vector exists; emitting 100% to burn "
+            log("latest.json is stale and no last-good vector exists or it is unusable; emitting 100% to burn "
                 f"UID {burn_uid}", alert=True)
+    elif strict and weights and not hotkeys:
+        refuse_reason = "missing_hotkeys"
+        vec, source, used_last_good, used_burn, _ = fallback("missing_hotkeys")
+        log("latest.json has no intended recipient hotkeys; refusing that vector", alert=True)
     else:
-        kept, dropped = filter_vector(weights, hotkeys, meta_hotkeys)
+        kept, dropped = verified_filter(weights, hotkeys, meta_hotkeys, strict)
+        recipients = {u: hotkeys[u] for u in kept if u in hotkeys}
         vec, used_burn = apply_empty_fallback(kept, burn_uid)
         if used_burn:
             source = "burn_fallback_empty"
@@ -504,7 +607,12 @@ def build_payload(latest_doc, meta_hotkeys, now, tempo, head, last_good, burn_ui
         "n_kept": len(vec),
         "jump_l1": jump,
         "weights": {str(u): v for u, v in sorted(vec.items())},
+        "source_at_utc": utc(source_at.timestamp()) if source_at else None,
+        "source_chain_block": source_block,
+        "hotkeys_by_uid": {} if used_burn else {str(u): h for u, h in sorted(recipients.items())},
     }
+    if legacy_transition:
+        detail["legacy_transition"] = True
     return vec, detail
 
 
@@ -727,6 +835,23 @@ def maybe_alert_overdue(stt, now, tempo, armed):
             f"(last_success={stt.get('last_success_utc')})", alert=True)
 
 
+def save_last_good(detail, at_utc):
+    """Persist only an accepted fresh vector, together with its original recipients and age."""
+    if (not detail["stale"] and detail["weights"] and not detail.get("used_burn_fallback")
+            and detail.get("source") in ("bx_latest", "latest")
+            and not detail.get("refuse_reason")):
+        record = {"at_utc": at_utc, "weights": detail["weights"],
+                  "source": detail["source"],
+                  "epoch_id": detail.get("epoch_id"),
+                  "bx_mode": detail.get("bx_mode"),
+                  "source_at_utc": detail["source_at_utc"],
+                  "source_chain_block": detail["source_chain_block"],
+                  "hotkeys_by_uid": detail["hotkeys_by_uid"]}
+        if detail.get("legacy_transition"):
+            record["legacy_transition"] = True
+        atomic_write(last_good_path(), record)
+
+
 def cycle(st, mode, force_prepare=False, cadence=None):
     """One loop iteration. Submits only when live gates, cadence window, rate limit, and CR-off all pass."""
     now = datetime.now(timezone.utc)
@@ -752,7 +877,8 @@ def cycle(st, mode, force_prepare=False, cadence=None):
         log(f"could not read BX latest.json at the configured path", alert=True)
         latest_doc = {}
     last_good = load_json(last_good_path(), None)
-    vec, detail = build_payload(latest_doc, meta_hk, now, tempo, head, last_good, BURN_UID)
+    vec, detail = build_payload(latest_doc, meta_hk, now, tempo, head, last_good, BURN_UID,
+                                require_hotkeys=True)
     try:
         uids, weights = process_for_chain(st, mg, vec)
     except Exception:
@@ -826,13 +952,7 @@ def cycle(st, mode, force_prepare=False, cadence=None):
     atomic_write(latest_out_path(), out)
 
     # Persist last-good only from a fresh, accepted live (non-preview, non-burn) vector.
-    if (not detail["stale"] and vec and not detail.get("used_burn_fallback")
-            and detail.get("source") in ("bx_latest", "latest")
-            and not detail.get("refuse_reason")):
-        atomic_write(last_good_path(), {"at_utc": out["at_utc"], "weights": detail["weights"],
-                                        "source": detail["source"],
-                                        "epoch_id": detail.get("epoch_id"),
-                                        "bx_mode": detail.get("bx_mode")})
+    save_last_good(detail, out["at_utc"])
 
     who = "ours" if ours_flag else "other_or_unknown"
     log(
@@ -885,6 +1005,70 @@ def cycle(st, mode, force_prepare=False, cadence=None):
         # Re-check after load: the address must still be the expected one and registered.
         log("wallet address is not the metagraph hotkey for our UID; refusing to submit", alert=True)
         return out
+    # Refresh registrations after loading the wallet, immediately before sending.
+    try:
+        current_last_good = load_json(last_good_path(), None)
+        current_hk, current_mg = metagraph_hotkeys(st)
+        current_head = int(st.get_current_block())
+        if current_hk.get(our_uid) != ss58:
+            log("validator UID changed before submission; refusing to submit", alert=True)
+            return out
+        submit_now = datetime.now(timezone.utc)
+        checked_vec, checked = build_payload(
+            latest_doc, current_hk, submit_now, tempo, current_head,
+            current_last_good, BURN_UID, require_hotkeys=True)
+        if (checked_vec != vec or checked["hotkeys_by_uid"] != detail["hotkeys_by_uid"]
+                or checked["source"] != detail["source"]):
+            vec, detail = checked_vec, checked
+            try:
+                uids, weights = process_for_chain(st, current_mg, vec)
+            except Exception:
+                traceback.print_exc()
+                uids, weights = simple_u16(vec)
+                log("process_weights_for_netuid failed; using simple u16 upscale", alert=True)
+            # Processing may itself take time. Verify once more against a fresh registration view.
+            final_hk, _ = metagraph_hotkeys(st)
+            final_head = int(st.get_current_block())
+            final_vec, final_detail = build_payload(
+                latest_doc, final_hk, datetime.now(timezone.utc), tempo, final_head,
+                current_last_good, BURN_UID, require_hotkeys=True)
+            if (final_hk.get(our_uid) != ss58 or final_vec != vec
+                    or final_detail["hotkeys_by_uid"] != detail["hotkeys_by_uid"]
+                    or final_detail["source"] != detail["source"]):
+                log("weights or registrations changed again before submission; retrying next cycle", alert=True)
+                return out
+    except Exception as e:
+        log(f"could not verify weight recipients before submission: {type(e).__name__}; refusing to submit",
+            alert=True)
+        return out
+
+    detail = checked
+    unexpected = [
+        int(u) for u, w in zip(uids, weights)
+        if w > 0 and (int(u) not in vec or (
+            not detail["used_burn_fallback"] and not detail.get("legacy_transition")
+            and str(int(u)) not in detail["hotkeys_by_uid"]))
+    ]
+    if unexpected or not uids or len(uids) != len(weights):
+        log(f"refusing to submit unverified or empty weight vector; unexpected uids={unexpected}", alert=True)
+        return out
+
+    save_last_good(detail, utc())
+    diff = row_diff({u: w for u, w in zip(uids, weights)}, chain)
+    out.update(detail=detail, uint_uids=uids, uint_weights=weights,
+               n_nonzero=sum(1 for w in weights if w > 0), diff=diff,
+               row_is_ours=row_is_ours(diff))
+    ours_frac = {u: w for u, w in zip(uids, weights)}
+    recipients = [
+        {"uid": int(u), "hotkey": detail["hotkeys_by_uid"].get(str(int(u))),
+         "current_hotkey": current_hk.get(int(u)), "weight": int(w)}
+        for u, w in zip(uids, weights) if w > 0
+    ]
+    log(f"verified submission recipients source={detail['source']} source_at={detail['source_at_utc']} "
+        f"source_block={detail['source_chain_block']} head={current_head} "
+        f"dropped={json.dumps(detail['dropped'])} recipients={json.dumps(recipients)}")
+    atomic_write(latest_out_path(), out)
+
     log(f"submitting set_weights cadence={cadence} uid={our_uid} n={len(uids)} "
         f"version_key={version_key} head={head} since={since} "
         f"source={detail.get('source')} epoch_id={detail.get('epoch_id')} "
