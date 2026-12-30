@@ -29,6 +29,7 @@ claim is left unpooled (nobody in it is paid from performance anyway).
 """
 from __future__ import annotations
 
+import hashlib
 import traceback
 
 import numpy as np
@@ -356,10 +357,34 @@ def _block_data(con, comp, assets, start, hk2key):
     return data
 
 
+def _block_fingerprint(con, comp, assets, start):
+    """Cheap fingerprint of the spool ensemble rows of one block.
+
+    INSERT OR REPLACE can rewrite counts (and the hotkey) while keeping the row count, and it assigns a new
+    rowid, so the fingerprint covers the row count plus every (asset, T, uid, hotkey, counts) value, in a
+    stable order. A changed block therefore misses the pair cache.
+    """
+    q = ",".join("?" * len(assets))
+    sql = ("SELECT asset, T, uid, hotkey, counts FROM ens WHERE comp=? AND T>=? AND T<? AND src='spool' AND asset IN ("
+           + q + ") ORDER BY asset, T, uid, hotkey")
+    h = hashlib.sha256()
+    n = 0
+    for asset, T, uid, hotkey, blob in con.execute(sql, (comp, int(start), int(start) + 12 * 3600, *assets)):
+        n += 1
+        for part in (asset, int(T), int(uid), hotkey):
+            b = str(part).encode()
+            h.update(len(b).to_bytes(4, "little"))
+            h.update(b)
+        blob = b"" if blob is None else bytes(blob)
+        h.update(len(blob).to_bytes(4, "little"))
+        h.update(blob)
+    return n, h.hexdigest()
+
+
 def block_links(con, pot, comp, assets, start, hk2key, min_overlap=None):
-    """Candidate pairs of one block (C_centered below the threshold), cached per (rule, pot, block)."""
+    """Candidate pairs of one block (C_centered below the threshold), cached per (rule, pot, block, data)."""
     min_overlap = MIN_OVERLAP_BY_POT.get(pot, MIN_OVERLAP) if min_overlap is None else min_overlap
-    ck = (RULE_VERSION, pot, int(start), int(min_overlap))
+    ck = (RULE_VERSION, pot, int(start), int(min_overlap), _block_fingerprint(con, comp, assets, start))
     if ck not in _PAIR_CACHE:
         keys, pairs = block_pairs(_block_data(con, comp, assets, start, hk2key), min_overlap=min_overlap)
         _PAIR_CACHE[ck] = [(keys[i], keys[j], cc, ov, msh) for i, j, cc, ov, msh in pairs
