@@ -391,3 +391,61 @@ def test_submit_weights_bypasses_sdk_precheck(monkeypatch):
     assert calls["wait_for_inclusion"] is True
     assert calls["wait_for_finalization"] is False
     assert calls["raise_error"] is False
+
+
+# 2.30: chain halt followed by a fast catch-up burst (Finney, 2026-12-30)
+@pytest.fixture
+def no_catchup():
+    S._CATCHUP = []
+    yield
+    S._CATCHUP = []
+
+
+def test_note_head_records_only_faster_than_real_time_jumps(no_catchup):
+    stt = {}
+    t0 = utc("2026-12-30T17:32:00Z")
+    assert S.note_head(stt, 9833978, t0) == 0
+    # normal progress: 5 blocks in 60 s
+    assert S.note_head(stt, 9833983, t0 + timedelta(seconds=60)) == 0
+    # catch-up: 1,228 blocks in 4 minutes
+    ex = S.note_head(stt, 9835211, t0 + timedelta(seconds=300))
+    assert ex > 1000 and stt["catchup"][-1]["from"] == 9833983 and stt["catchup"][-1]["to"] == 9835211
+    assert stt["head_obs"]["block"] == 9835211
+    # a long halt (head unchanged) records nothing
+    assert S.note_head(stt, 9835211, t0 + timedelta(hours=3)) == 0
+
+
+def test_fresh_vector_from_halt_block_survives_catch_up(no_catchup):
+    stt = {}
+    t0 = utc("2026-12-30T17:30:00Z")
+    S.note_head(stt, 9833943, t0)
+    S.note_head(stt, 9836195, t0 + timedelta(minutes=9))          # 2,252 blocks in 9 minutes
+    now = t0 + timedelta(minutes=70)
+    head = 9836195 + 300
+    doc = {"at_utc": "2026-12-30T17:13:45Z", "chain_block": 9833943, "weights_by_uid": {"3": 1.0}}
+    vec, det = S.build_payload(doc, META, now, TEMPO, head=head, last_good={"weights": {"2": 1.0}})
+    assert not det["stale"] and vec == {3: 1.0}
+    # without the recorded burst the same file is stale by block
+    S._CATCHUP = []
+    vec2, det2 = S.build_payload(doc, META, now, TEMPO, head=head, last_good={"weights": {"2": 1.0}})
+    assert det2["stale"] and vec2 == {2: 1.0}
+
+
+def test_catch_up_does_not_rescue_a_genuinely_old_block(no_catchup):
+    stt = {}
+    t0 = utc("2026-12-30T17:30:00Z")
+    S.note_head(stt, 9833943, t0)
+    S.note_head(stt, 9836195, t0 + timedelta(minutes=9))
+    now = t0 + timedelta(minutes=70)
+    # source block written before the burst but more than 2 tempos of real-time blocks earlier
+    doc = {"at_utc": "2026-12-30T18:39:00Z", "chain_block": 9833943 - 2 * TEMPO - 50, "weights_by_uid": {"3": 1.0}}
+    vec, det = S.build_payload(doc, META, now, TEMPO, head=9836195 + 300, last_good={"weights": {"2": 1.0}})
+    assert det["stale"]
+
+
+def test_catchup_excess_counts_only_blocks_after_source():
+    ev = [{"from": 100, "to": 2100, "excess": 1900}]
+    assert S.catchup_excess(50, 3000, ev) == 1900
+    assert S.catchup_excess(2100, 3000, ev) == 0
+    assert S.catchup_excess(1600, 3000, ev) == 500
+

@@ -140,6 +140,63 @@ def parse_latest(doc):
     return at, weights, hotkeys, chain_block
 
 
+# Chain catch-up after a halt (2.30). Finney stopped at block 9833943 on 2026-12-30 for ~17 h, then produced
+# ~2,250 blocks in ~7 minutes. Counted as ordinary blocks, that burst made a wall-clock-fresh scorer vector look
+# 6+ tempos old, and the setter burned for over an hour. The setter now records head jumps that are far faster than
+# real time while it watches the chain, and leaves those surplus blocks out of the block-age checks. A source whose
+# own clock is fresh but whose block is old with no observed burst (a stuck head file) is still stale.
+CATCHUP_RATE = float(os.environ.get("SETTER_CATCHUP_RATE", "1.5"))
+CATCHUP_SLACK_BLOCKS = int(os.environ.get("SETTER_CATCHUP_SLACK_BLOCKS", "25"))
+CATCHUP_KEEP_BLOCKS = int(os.environ.get("SETTER_CATCHUP_KEEP_BLOCKS", "7200"))
+_CATCHUP = []   # [{"from": block, "to": block, "excess": blocks, "at_utc": str}], loaded from and saved to state.json
+
+
+def note_head(stt, head, now, block_time_s=BLOCK_TIME_S):
+    """Record a head jump that is faster than real time. Mutates stt; returns the excess blocks just recorded."""
+    global _CATCHUP
+    if head is None:
+        return 0
+    head = int(head)
+    events = [e for e in (stt.get("catchup") or []) if isinstance(e, dict)
+              and int(e.get("to", 0)) >= head - CATCHUP_KEEP_BLOCKS]
+    excess = 0
+    prev = stt.get("head_obs") or {}
+    prev_at = parse_iso(prev.get("at_utc"))
+    try:
+        prev_block = int(prev.get("block"))
+    except (TypeError, ValueError):
+        prev_block = None
+    if prev_block is not None and prev_at is not None and head > prev_block:
+        elapsed = max(0.0, (now - prev_at).total_seconds())
+        allowed = int(elapsed / block_time_s * CATCHUP_RATE) + CATCHUP_SLACK_BLOCKS
+        excess = (head - prev_block) - allowed
+        if excess > 0:
+            events.append({"from": prev_block, "to": head, "excess": int(excess), "at_utc": utc(now.timestamp())})
+            log(f"chain head jumped {head - prev_block} blocks in {elapsed:.0f}s; treating {excess} as "
+                f"catch-up blocks in age checks", alert=True)
+        else:
+            excess = 0
+    stt["head_obs"] = {"block": head, "at_utc": utc(now.timestamp())}
+    stt["catchup"] = events
+    _CATCHUP = list(events)
+    return excess
+
+
+def catchup_excess(chain_block, head, events=None):
+    """Surplus catch-up blocks recorded strictly after chain_block and up to head."""
+    total = 0
+    for e in (_CATCHUP if events is None else events):
+        try:
+            lo, hi, ex = int(e["from"]), int(e["to"]), int(e["excess"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        lo = max(lo, int(chain_block))
+        hi = min(hi, int(head))
+        if hi > lo:
+            total += min(ex, hi - lo)
+    return total
+
+
 def is_stale(at, now, tempo_blocks, block_time_s=BLOCK_TIME_S, n_tempos=STALE_TEMPOS, chain_block=None, head=None):
     """True if latest.json is older than n_tempos, by timestamp and/or chain_block."""
     limit_s = n_tempos * tempo_blocks * block_time_s
@@ -148,7 +205,8 @@ def is_stale(at, now, tempo_blocks, block_time_s=BLOCK_TIME_S, n_tempos=STALE_TE
         stale_time = (now - at).total_seconds() > limit_s
     stale_block = False
     if chain_block is not None and head is not None:
-        stale_block = (head - chain_block) > n_tempos * tempo_blocks
+        gap = (head - chain_block) - catchup_excess(chain_block, head)
+        stale_block = gap > n_tempos * tempo_blocks
     if at is None and chain_block is None:
         return True
     return stale_time or stale_block
@@ -859,6 +917,12 @@ def cycle(st, mode, force_prepare=False, cadence=None):
     armed = ARMED_FILE.is_file()
     may_submit, gate_reason = live_gates(mode, armed)
     head, tempo, pos, rate = chain_epoch(st)
+    try:
+        hstt = read_state()
+        note_head(hstt, head, now)
+        write_state(hstt)
+    except Exception:
+        traceback.print_exc()
     version_key = chain_version_key(st)
     cr = chain_commit_reveal(st)
     meta_hk, mg = metagraph_hotkeys(st)
