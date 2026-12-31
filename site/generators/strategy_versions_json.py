@@ -426,8 +426,15 @@ def main() -> None:
     ap.add_argument("--backtests", default="/srv/sn50/strategy-runner/backtests.json")
     ap.add_argument("--out", default="/var/www/sn50/paper/versions.json")
     ap.add_argument("--fills-dir", default=None, help="default: <out dir>/fills")
+    ap.add_argument(
+        "--extra-db",
+        action="append",
+        default=None,
+        help="optional extra shadow DB(s); defaults to /srv/sn50/equity-shadow/equity_shadow.sqlite if present",
+    )
     args = ap.parse_args()
 
+    extra_dbs = args.extra_db if args.extra_db is not None else ["/srv/sn50/equity-shadow/equity_shadow.sqlite"]
     out_dir = os.path.dirname(os.path.abspath(args.out))
     fills_dir = args.fills_dir or os.path.join(out_dir, "fills")
     try:
@@ -435,12 +442,21 @@ def main() -> None:
     except Exception as exc:  # never block the versions export on fills
         print(f"fills export failed: {exc}")
         fills_links = {}
+    for edb in extra_dbs:
+        if edb and os.path.exists(edb):
+            try:
+                for k, v in export_fills(edb, fills_dir).items():
+                    fills_links.setdefault(k, v)
+            except Exception as exc:
+                print(f"extra fills export failed for {edb}: {exc}")
     try:
         signal_meta_url = export_signal_meta(args.db, fills_dir)
-    except Exception as exc:  # never block the versions export
+    except Exception as exc:  # never block the versions export on fills
         print(f"signal meta export failed: {exc}")
         signal_meta_url = None
-    payload = build_payload(args.db, args.legacy_paper_db, args.backtests, fills_links, signal_meta_url)
+    payload = build_payload(
+        args.db, args.legacy_paper_db, args.backtests, fills_links, signal_meta_url, extra_dbs=extra_dbs
+    )
     os.makedirs(out_dir, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=out_dir, prefix=".versions.")
     with os.fdopen(fd, "w") as f:
