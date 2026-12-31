@@ -35,6 +35,7 @@ PUBLIC_CODE = [
     "tests/test_partition.py", "tests/test_bx_pot_credit_publish.py", "tests/test_bx_binned_export.py", "tests/test_public_replay.py",
     "tools/push_client.py", "tools/public_backtest.py", "tools/public_replay.py", "tools/public_audit.py", "tools/bx_runtime.py", "tools/bx_nullshare.py", "tools/bx_shadow_offline.py",
     "web/llm.md.tmpl", "web/llm_changelog.md",
+    "site/generators/payouts_json.py", "tests/test_payouts_json.py",
     "deploy/systemd/sn50-ingest.service", "deploy/systemd/sn50-metagraph.service", "deploy/systemd/sn50-scorer.service",
     "deploy/systemd/sn50-publisher.service", "deploy/systemd/sn50-bx-shadow.service",
     "deploy/systemd/sn50-weights-dryrun.service", "deploy/systemd/sn50-weight-setter.service", "deploy/systemd/sn50-llmtxt.service", "deploy/systemd/sn50-llmtxt.timer",
@@ -361,6 +362,11 @@ def resolve_public_files(app: pathlib.Path, roots: dict | None = None) -> dict:
         if bad:
             raise PublishError(f"refusing to publish: {bad}")
         files[rel] = data
+    payouts = "site/generators/payouts_json.py"
+    if app.resolve() == pathlib.Path("/srv/sn50/app") and payouts in PUBLIC_CODE:
+        running = pathlib.Path("/srv/sn50/site/payouts_json.py")
+        if not running.is_file() or files.get(payouts) != running.read_bytes():
+            disagreements.append(f"{payouts}: published copy differs from the script run by synth-payouts-json")
     if disagreements:
         raise PublishError("running service trees disagree; not publishing a mixed tree: " + "; ".join(disagreements))
     if not files:
