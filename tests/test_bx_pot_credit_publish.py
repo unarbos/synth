@@ -222,3 +222,26 @@ def test_no_makeup_leaves_rows_unchanged():
     rows = epoch_rows(detail, {"7": 1.0}, "t", 1, "redistribute", "", {})
     before = [dict(r) for r in rows]
     assert apply_makeup(rows, {"7": 1.0}, {7}) == before and apply_makeup(rows, {"7": 1.0}, set()) == before
+
+
+
+def test_carried_registration_is_exported_under_its_new_uid(tmp_path):
+    con, _ = _memdb()
+    con.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
+    con.execute("UPDATE regs SET uid=251 WHERE key='[67, 10]'")
+    con.execute("INSERT INTO meta VALUES(?,?)", ("prune_carryover:5Hotkey67", json.dumps(
+        {"old_key": [67, 10], "uid": 251, "reg_block": 9600100, "fresh_key": None, "pruned_block": 9600050})))
+    detail = {"pots": {"1h": {"paid": True, "share": 1.0, "effective_share": 1.0}},
+              "regs": {"1h": {"[67, 10]": {"trail": 2.0, "D": -0.5, "v": 1.5, "ramp": 1.0, "w": 0.6},
+                              "[7, 11]": {"trail": 1.0, "D": 0.0, "v": 1.0, "ramp": 1.0, "w": 0.4}}}}
+    weights = {"251": 0.6, "7": 0.4, "67": 0.0}
+    con.execute("INSERT INTO epochs VALUES(?,?,?,?,?,?,?)",
+                ("2026-12-31T10:41:14Z", "launch", 9600200, json.dumps(weights), json.dumps(detail), 0, 0))
+    b = build(con, {"weights_by_uid": weights}, dvol_dir=tmp_path)
+    assert check_sums(b["current"], weights) == []
+    now = [r for r in b["current"] if r["hotkey"] == "5Hotkey67"]
+    assert len(now) == 1 and now[0]["uid"] == 251 and now[0]["reg_block"] == 10
+    old = [r for r in b["epochs"] if r["at_utc"] == "2026-11-27T22:00:00Z" and r["hotkey"] == "5Hotkey67"]
+    assert old and {r["uid"] for r in old} == {67}
+    later = [r for r in b["epochs"] if r["at_utc"] == "2026-12-31T10:41:14Z" and r["hotkey"] == "5Hotkey67"]
+    assert len(later) == 1 and later[0]["uid"] == 251

@@ -94,8 +94,21 @@ def block_status(final, matured) -> str:
     return "FINAL" if int(final or 0) else "provisional"
 
 
+def load_carryovers(con) -> dict:
+    """2.33: (old uid, old reg block) -> (new uid, pruned block) for applied 2.31 prune carryovers."""
+    out = {}
+    try:
+        rows = con.execute("SELECT k, v FROM meta WHERE k LIKE 'prune_carryover:%'").fetchall()
+    except sqlite3.Error:
+        return out
+    for r in rows:
+        d = json.loads(r["v"] if isinstance(r, sqlite3.Row) else r[1])
+        out[parse_reg_key(d["old_key"])] = (int(d["uid"]), int(d["pruned_block"]))
+    return out
+
+
 def epoch_rows(detail: dict, weights: dict, at_utc: str, chain_block, unpaid_mode: str,
-               ledger_start_utc: str, hotkeys: dict) -> list[dict]:
+               ledger_start_utc: str, hotkeys: dict, carryovers: dict | None = None) -> list[dict]:
     pots = detail.get("pots") or {}
     regs = detail.get("regs") or {}
     weights = {str(k): float(v) for k, v in (weights or {}).items()}
@@ -111,13 +124,18 @@ def epoch_rows(detail: dict, weights: dict, at_utc: str, chain_block, unpaid_mod
             uid, reg_block = parse_reg_key(k)
             w = float(rec.get("w") or 0.0)
             contrib = eff * w
+            hotkey = hotkeys.get((uid, reg_block))
+            carried = (carryovers or {}).get((uid, reg_block))
+            # Preserve historical epochs before the prune. reg_block stays the identifier of the original registration.
+            if carried is not None and chain_block is not None and int(chain_block) > carried[1]:
+                uid = carried[0]
             fw = float(weights.get(str(uid), 0.0))
             rows.append({
                 "at_utc": at_utc,
                 "chain_block": chain_block,
                 "uid": uid,
                 "reg_block": reg_block,
-                "hotkey": hotkeys.get((uid, reg_block)),
+                "hotkey": hotkey,
                 "pot": pot,
                 "pot_label": POT_LABEL[pot],
                 "credit_trailing": float(rec.get("trail") or 0.0),
@@ -439,6 +457,7 @@ def all_epoch_rows(con, hotkeys: dict, latest: dict | None) -> list[dict]:
     ledger = (latest or {}).get("ledger_start_utc") or ""
     unpaid = (latest or {}).get("unpaid_mode") or ""
     makeup_uids = load_makeup_uids(con)
+    carryovers = load_carryovers(con)
     try:
         cur = con.execute("SELECT at, mode, chain_block, weights, detail FROM epochs ORDER BY at")
     except sqlite3.Error:
@@ -446,7 +465,7 @@ def all_epoch_rows(con, hotkeys: dict, latest: dict | None) -> list[dict]:
     for r in cur:
         detail = json.loads(r["detail"] or "{}")
         weights = json.loads(r["weights"] or "{}")
-        out.extend(apply_makeup(epoch_rows(detail, weights, r["at"], r["chain_block"], unpaid, ledger, hotkeys), weights,
+        out.extend(apply_makeup(epoch_rows(detail, weights, r["at"], r["chain_block"], unpaid, ledger, hotkeys, carryovers), weights,
                                 makeup_uids))
     return out
 
@@ -464,7 +483,7 @@ def build(con, latest: dict | None = None, dvol_dir: Path = BX_DIR_DATA) -> dict
         weights = json.loads(row["weights"] or "{}")
         at, chain_block = row["at"], row["chain_block"]
         pots = detail.get("pots") or {}
-        current = apply_makeup(epoch_rows(detail, weights, at, chain_block, unpaid, ledger, hotkeys), weights,
+        current = apply_makeup(epoch_rows(detail, weights, at, chain_block, unpaid, ledger, hotkeys, load_carryovers(con)), weights,
                                load_makeup_uids(con))
     epochs = all_epoch_rows(con, hotkeys, latest)
     blocks_meta, blocks = pblock_rows(con, hotkeys)
