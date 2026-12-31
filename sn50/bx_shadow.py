@@ -561,15 +561,141 @@ class Ledger:
             k = tuple(json.loads(key)); reg = bx.Registration(k, uid, born, d0, json.loads(hks), rs)
             self.t.regs[k] = reg; self.t.by_uid[uid] = (reg, ck, rb)
             for h in reg.hotkeys: self.hk2key[(uid, h)] = k
+        self.carry = {}; self.carry_done = {}; self.carry_alias = {}
+        self._load_carryover()
+        self._apply_carryover_loaded()
 
     def observe(self, uid, hk, ck, rb, now, P, T_reg):
         n_sw = len(self.t.swaps)
-        reg = self.t.observe(uid, hk, ck, rb, now, P, T_reg); self.hk2key[(uid, hk)] = reg.key
+        reg = self._carryover(uid, hk, ck, rb, now)
+        if reg is None:
+            reg = self.t.observe(uid, hk, ck, rb, now, P, T_reg)
+        self.hk2key[(uid, hk)] = reg.key
         for s in self.t.swaps[n_sw:]:
             self.con.execute("INSERT INTO swaps VALUES(?,?,?,?)", (s["at"], s["uid"], s["old"], s["new"]))
         _, ck2, rb2 = self.t.by_uid[uid]
         self.con.execute("INSERT OR REPLACE INTO regs(key, uid, born, d0, hotkeys, coldkey, reg_block, ramp_start) VALUES(?,?,?,?,?,?,?,?)",
                          (json.dumps(list(reg.key)), uid, reg.born, json.dumps(reg.d0), json.dumps(reg.hotkeys), ck2, rb2, reg.ramp_start))
+
+
+    # ---- 2.31 prune carryover (explicit list sn50/prune_carryover.json) ----
+    def _load_carryover(self):
+        """Reads the closed carryover list. A missing or unreadable file means no carryover (logged, never fatal)."""
+        path = pathlib.Path(os.environ.get("BX_PRUNE_CARRYOVER", str(pathlib.Path(__file__).with_name("prune_carryover.json"))))
+        try:
+            doc = json.loads(path.read_text())
+        except FileNotFoundError:
+            return
+        except Exception as e:
+            print(f"{utc(time.time())} prune carryover list unreadable ({type(e).__name__}); no carryover", flush=True)
+            return
+        for e in doc.get("entries", []):
+            try:
+                hk = str(e["hotkey"]); key = tuple(e["old_key"])
+                self.carry[hk] = dict(hotkey=hk, coldkey=str(e["coldkey"]), old_key=key, old_reg_block=int(e["old_reg_block"]),
+                                      pruned_block=int(e["pruned_block"]), pruned_uid=int(e["pruned_uid"]))
+            except Exception as ex:
+                print(f"{utc(time.time())} prune carryover entry skipped ({type(ex).__name__})", flush=True)
+
+    def _carry_rows(self):
+        return {tuple(json.loads(k)): (uid, rb) for k, uid, rb in self.con.execute("SELECT key, uid, reg_block FROM regs")}
+
+    def _carry_used(self, e):
+        return self.con.execute("SELECT 1 FROM meta WHERE k=?", ("prune_carryover:" + e["hotkey"],)).fetchone() is not None
+
+    def _carry_eligible(self, e, rows=None):
+        """The old registration exists and this entry has not been used yet (one carryover per listed hotkey). A fresh
+        registration of the hotkey recorded before this rule ran does not block it: it is linked instead."""
+        return e["old_key"] in self.t.regs and not self._carry_used(e)
+
+    def _carry_link(self, e, uid, hk, ck, rb, fresh_key=None):
+        """Make the old registration the current registration of uid (registered at rb), on any uid."""
+        old = self.t.regs[e["old_key"]]
+        old.uid = int(uid)
+        if hk not in old.hotkeys:
+            old.hotkeys.append(hk)
+        self.t.by_uid[uid] = (old, ck, rb)
+        self.hk2key[(uid, hk)] = old.key
+        self.carry_done[e["hotkey"]] = dict(uid=int(uid), reg_block=rb, fresh_key=fresh_key)
+        if fresh_key is not None:
+            self.carry_alias[fresh_key] = old.key
+        self.con.execute("INSERT OR REPLACE INTO regs(key, uid, born, d0, hotkeys, coldkey, reg_block, ramp_start) VALUES(?,?,?,?,?,?,?,?)",
+                         (json.dumps(list(old.key)), int(uid), old.born, json.dumps(old.d0), json.dumps(old.hotkeys), ck, rb, old.ramp_start))
+        self.con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", ("prune_carryover:" + hk, json.dumps(dict(
+            old_key=list(old.key), uid=int(uid), reg_block=rb, fresh_key=list(fresh_key) if fresh_key is not None else None,
+            pruned_block=e["pruned_block"]))))
+        print(f"{utc(time.time())} prune carryover: {hk} continues registration {list(old.key)} at uid {uid} reg_block {rb}", flush=True)
+        return old
+
+    def _carryover(self, uid, hk, ck, rb, now):
+        """Before the normal tracker: a listed hotkey registered again after its prune continues its pre-prune
+        registration (same key, born, ramp_start and d0; no new entry debt). Returns that registration or None."""
+        e = self.carry.get(hk)
+        if e is None or rb is None or rb <= e["pruned_block"] or ck != e["coldkey"]:
+            return None
+        done = self.carry_done.get(hk)
+        if done is not None:
+            if done["reg_block"] == rb:
+                old = self.t.regs[e["old_key"]]
+                if old.uid != uid:          # moved to another uid by a later registration of the same hotkey: follow it
+                    old.uid = int(uid)
+                self.t.by_uid[uid] = (old, ck, rb)
+                return old
+            return None                     # used once; a later registration of the hotkey is a new registration
+        cur = self.t.by_uid.get(uid)
+        if cur is not None and cur[0].key == e["old_key"]:
+            return None
+        rows = self._carry_rows()
+        if not self._carry_eligible(e, rows):
+            return None
+        fresh_key = None
+        if cur is not None and cur[2] == rb and hk in cur[0].hotkeys:
+            fresh_key = cur[0].key          # already recorded as a fresh registration (before this rule ran)
+        return self._carry_link(e, uid, hk, ck, rb, fresh_key)
+
+    def _apply_carryover_loaded(self):
+        """On load: restore carryover links recorded earlier, link a listed hotkey that came back before this rule ran,
+        and map the uids/keys involved onto the old registration."""
+        if not self.carry:
+            return
+        rows = self._carry_rows()
+        current_keys = {r.key for r, _, _ in self.t.by_uid.values()}
+        for hk, e in self.carry.items():
+            old = self.t.regs.get(e["old_key"])
+            if old is None:
+                continue
+            rec = self.con.execute("SELECT v FROM meta WHERE k=?", ("prune_carryover:" + hk,)).fetchone()
+            linked = None
+            if rec:
+                d = json.loads(rec[0]); linked = (d["uid"], d["reg_block"])
+                fk = tuple(d["fresh_key"]) if d.get("fresh_key") is not None else None
+            else:
+                fk = None
+                for uid, (reg, ck, rb) in self.t.by_uid.items():
+                    if reg.key != e["old_key"] and hk in reg.hotkeys and ck == e["coldkey"] and rb is not None and rb > e["pruned_block"]:
+                        if self._carry_eligible(e, rows):
+                            self._carry_link(e, uid, hk, ck, rb, reg.key)
+                            linked = (uid, rb); fk = reg.key
+                        break
+            if linked is None:
+                continue
+            uid, rb = linked
+            self.carry_done[hk] = dict(uid=int(uid), reg_block=rb, fresh_key=fk)
+            ck = self.t.by_uid.get(uid, (None, e["coldkey"], None))[1]
+            old.uid = int(uid)
+            self.t.by_uid[uid] = (old, ck, rb)
+            self.hk2key[(uid, hk)] = old.key
+            if fk is not None:
+                self.carry_alias[fk] = old.key
+        # forecasts submitted by the pruned registration carry its old uid
+        for hk, e in self.carry.items():
+            if e["old_key"] in self.t.regs:
+                self.hk2key[(e["pruned_uid"], hk)] = e["old_key"]
+        for fk, ok in self.carry_alias.items():
+            for (u, h), k in list(self.hk2key.items()):
+                if k == fk:
+                    self.hk2key[(u, h)] = ok
+        del current_keys
 
 
 def latest_snapshot():

@@ -1,0 +1,32 @@
+{
+  "rule": "2.31 prune carryover",
+  "description": "Explicit, closed list of hotkeys pruned on 2026-12-30 because the weight setter put 100% on the burn UID after the Finney halt. When exactly the listed hotkey (under the listed coldkey) is registered again after its prune, the registration continues the listed pre-prune registration: same born, ramp_start and entry debt d0, and the same registration key, so its stored per-block credits and its debt carry over. No new entry debt and no ramp from zero. It applies once per entry, only to a registration first seen after the prune, never to any other hotkey, and it never changes stored block credits. Pay from the burn window is not recreated.",
+  "entries": [
+    {
+      "hotkey": "5HKmPvt8fG22za5pxW7hFoL3pUfJREmtKk7qpcsAoWNTGXvw",
+      "coldkey": "5HmkZEsw6Aj2CBF3Cxx7Be6Dic6eCox8fUsaLXxjQaBWpCDP",
+      "pruned_uid": 245,
+      "old_key": [
+        245,
+        9295199
+      ],
+      "old_reg_block": 9295199,
+      "pruned_block": 9836402,
+      "pruned_at_utc": "2026-12-30T18:21:00Z",
+      "reason": "Pruned at block 9836402 (2026-12-30 18:21 UTC) during the burn window (setter 100% on UID 0 from 17:59 UTC, burn emission from epoch block 9836337 at 18:08 UTC). Before it, UID 245 had emission 7,472,297,446 and incentive 2720 and 1.2% weight in the 17:13Z epoch; after it, every miner emission was 0 and the oldest-registration tie-break picked it. It would not have been pruned under the weights in force before the burn."
+    },
+    {
+      "hotkey": "5HHF1poAVXReAE6bF79uVkRYrYshaqhTHLzKw5KLKDEv2w2w",
+      "coldkey": "5G6ihvAGTYxHXD9hwWWqrB1VrcqLNYxouBHMxVRbABTtGSg8",
+      "pruned_uid": 91,
+      "old_key": [
+        91,
+        9331185
+      ],
+      "old_reg_block": 9331185,
+      "pruned_block": 9836516,
+      "pruned_at_utc": "2026-12-30T18:43:48Z",
+      "reason": "Pruned at block 9836516 (2026-12-30 18:43:48 UTC) during the burn window (setter 100% on UID 0 from 17:59 UTC, burn emission from epoch block 9836337 at 18:08 UTC). Before it, UID 91 had emission 34,503,098 and incentive 12 and keep-alive weight; after it, every miner emission was 0 and the oldest-registration tie-break picked it next. It would not have been pruned under the weights in force before the burn."
+    }
+  ]
+}

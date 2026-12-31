@@ -29,7 +29,7 @@ PUBLIC_CODE = [
     "sn50/scorer.py", "sn50/scoring_adapter.py", "sn50/db.py", "sn50/publisher.py", "sn50/metagraph_sync.py",
     "sn50/weights_dryrun.py", "sn50/weight_setter.py", "sn50/bx.py", "sn50/bx_density.py", "sn50/bx_data.py", "sn50/bx_house.py",
     "sn50/bx_shadow.py", "sn50/bx_straddle.py", "sn50/bx_synth.py", "sn50/bx_gate.py", "sn50/llm_doc.py", "sn50/bx_pot_credit_publish.py",
-    "sn50/bx_binned_export.py",
+    "sn50/bx_binned_export.py", "sn50/prune_carryover.json",
     "tests/test_bx.py", "tests/test_bx_straddle.py", "tests/test_llm_doc.py", "tests/test_publication_embargo.py", "tests/test_redteam_fixes.py",
     "tests/test_weight_setter.py",
     "tests/test_partition.py", "tests/test_bx_pot_credit_publish.py", "tests/test_bx_binned_export.py", "tests/test_public_replay.py",
