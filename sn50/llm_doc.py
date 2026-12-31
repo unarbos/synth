@@ -61,6 +61,7 @@ STRATEGY_PUBLIC_CODE = [
     "strategy/__init__.py",
     "strategy/backtest.py",
     "strategy/equity_shadow.py",
+    "strategy/crypto_shadow.py",
     "strategy/registry.py",
     "strategy/runner.py",
     "strategy/signal_select.py",
@@ -81,6 +82,7 @@ STRATEGY_PUBLIC_CODE = [
     "strategy/tests/test_signal_loader.py",
     "strategy/tests/test_simulator.py",
     "strategy/tests/test_versions_json.py",
+    "strategy/tests/test_crypto_shadow.py",
 ]
 PUBLIC_CODE.extend(STRATEGY_PUBLIC_CODE)
 

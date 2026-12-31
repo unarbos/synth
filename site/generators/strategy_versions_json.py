@@ -278,6 +278,54 @@ SIGNAL_META_COLUMNS = (
 )
 
 
+SHADOW_FILL_COLUMNS = (
+    "fill_id", "quote_id", "ts_ms", "version", "asset", "side", "price", "qty", "notional", "fee",
+    "trigger", "queue_ahead", "cum_vol_at_px", "touch_ts_ms", "pre_touch_mid", "mid_at_fill",
+    "edge_at_fill_bps", "mid_10s", "markout_10s_bps", "markout_10s_ts_ms",
+    "mid_60s", "markout_60s_bps", "markout_60s_ts_ms",
+    "mid_300s", "markout_300s_bps", "markout_300s_ts_ms",
+    "quote_ts_ms", "quote_z_1h", "quote_tail_mass", "quote_tail_flag",
+)
+
+
+def export_shadow_fills(db_path: str, fills_dir: str) -> dict[str, str]:
+    """Export realistic-fill shadow fills with touch time, mid-stream markouts and quote-time signal.
+
+    Only for shadow DBs whose shadow_fills table carries the crypto-shadow columns
+    (touch_ts_ms, mid_300s, quote_z_1h); other DBs are left to export_fills.
+    """
+    if not db_path or not os.path.exists(db_path):
+        return {}
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=20)
+    links: dict[str, str] = {}
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(shadow_fills)")}
+        if not {"touch_ts_ms", "mid_300s", "quote_z_1h"} <= cols:
+            return {}
+        os.makedirs(fills_dir, exist_ok=True)
+        versions = [r[0] for r in conn.execute("SELECT version FROM strategy_meta ORDER BY version")]
+        for ver in versions:
+            safe = "".join(ch for ch in ver if ch.isalnum() or ch in "_-")
+            if not safe:
+                continue
+            rows = conn.execute(
+                f"SELECT {', '.join(SHADOW_FILL_COLUMNS)} FROM shadow_fills WHERE version=? "
+                "ORDER BY ts_ms ASC, rowid ASC",
+                (ver,),
+            ).fetchall()
+            fd, tmp = tempfile.mkstemp(dir=fills_dir, prefix=f".{safe}.", suffix=".csv")
+            with os.fdopen(fd, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(SHADOW_FILL_COLUMNS)
+                w.writerows(rows)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, os.path.join(fills_dir, f"{safe}.csv"))
+            links[ver] = f"fills/{safe}.csv"
+        return links
+    finally:
+        conn.close()
+
+
 def export_signal_meta(db_path: str, fills_dir: str) -> str | None:
     """Write decision_signal_meta.csv (per-decision round/weight provenance); return relative URL."""
     if not db_path or not os.path.exists(db_path):
@@ -372,7 +420,7 @@ def build_payload(
             continue
         for ev in _load_from_strategy_db(edb):
             if ev["version"] not in runner_by_ver:
-                ev["source"] = "equity_shadow"
+                ev["source"] = "crypto_shadow" if "crypto-shadow" in edb else "equity_shadow"
                 runner_versions.append(ev)
                 runner_by_ver[ev["version"]] = ev
     versions: list[dict[str, Any]] = list(runner_versions)
@@ -434,7 +482,10 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    extra_dbs = args.extra_db if args.extra_db is not None else ["/srv/sn50/equity-shadow/equity_shadow.sqlite"]
+    extra_dbs = args.extra_db if args.extra_db is not None else [
+        "/srv/sn50/equity-shadow/equity_shadow.sqlite",
+        "/srv/sn50/crypto-shadow/crypto_shadow.sqlite",
+    ]
     out_dir = os.path.dirname(os.path.abspath(args.out))
     fills_dir = args.fills_dir or os.path.join(out_dir, "fills")
     try:
@@ -445,7 +496,8 @@ def main() -> None:
     for edb in extra_dbs:
         if edb and os.path.exists(edb):
             try:
-                for k, v in export_fills(edb, fills_dir).items():
+                rich = export_shadow_fills(edb, fills_dir)
+                for k, v in (rich or export_fills(edb, fills_dir)).items():
                     fills_links.setdefault(k, v)
             except Exception as exc:
                 print(f"extra fills export failed for {edb}: {exc}")
