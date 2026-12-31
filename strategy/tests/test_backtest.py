@@ -93,7 +93,7 @@ def _synthetic_tape() -> HistoricalTape:
 
 def test_registry_contains_v0_v1_v2() -> None:
     versions = list_versions()
-    assert versions == ("v0_baseline", "v1_tail_gated_mm", "v2_tail_gated_carry")
+    assert versions == ("v0_baseline", "v1_tail_gated_mm", "v2_tail_gated_carry", "v3_tail_gated_mm_hourly_vol", "v4_tail_gated_carry_hourly_vol")
     for ver in versions:
         s = build_strategy(ver)
         assert s.version == ver
@@ -204,7 +204,7 @@ def test_load_tape_from_paper_db_and_export_with_backtests() -> None:
 
         payload = mod.build_payload(str(Path(tmp) / "missing.sqlite"), str(db_path), str(bt_path))
         vers = [v["version"] for v in payload["versions"]]
-        assert vers == ["v0_baseline", "v1_tail_gated_mm", "v2_tail_gated_carry"]
+        assert vers == ["v0_baseline", "v1_tail_gated_mm", "v2_tail_gated_carry", "v3_tail_gated_mm_hourly_vol", "v4_tail_gated_carry_hourly_vol"]
         assert payload["versions"][0]["source"] == "legacy_paper_book"
         assert payload["versions"][1]["source"] == "backtest"
         assert "(Backtest)" in payload["versions"][1]["name"]

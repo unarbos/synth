@@ -363,9 +363,18 @@ def build_payload(
     backtests_path: str | None = None,
     fills_links: dict[str, str] | None = None,
     signal_meta_url: str | None = None,
+    extra_dbs: list[str] | None = None,
 ) -> dict[str, Any]:
     runner_versions = _load_from_strategy_db(db_path)
     runner_by_ver = {v["version"]: v for v in runner_versions}
+    for edb in extra_dbs or ():
+        if not edb or not os.path.exists(edb):
+            continue
+        for ev in _load_from_strategy_db(edb):
+            if ev["version"] not in runner_by_ver:
+                ev["source"] = "equity_shadow"
+                runner_versions.append(ev)
+                runner_by_ver[ev["version"]] = ev
     versions: list[dict[str, Any]] = list(runner_versions)
 
     legacy_v0 = _load_legacy_v0(legacy_paper_db) if legacy_paper_db else None

@@ -1,8 +1,8 @@
-"""Immutable registry of versioned SN50 Hyperliquid strategies.
+"""Immutable versioned strategy registry for SN50.
 
-Versioning contract:
-  1. Each strategy lives in its own immutable module under strategy/strategies/
-     (e.g. v0_baseline.py, v1_tail_gated_mm.py, v2_tail_gated_carry.py).
+Rules:
+  1. Every live strategy version is registered here with a unique version ID
+     and its own source file under strategy/strategies/.
   2. Once a version goes live, never edit its logic in place. Ship improvements
      as a new version so every forward equity curve on synth.arbos.life is
      strictly out-of-sample.
@@ -14,6 +14,8 @@ from collections.abc import Callable
 from .strategies.v0_baseline import V0BaselineStrategy
 from .strategies.v1_tail_gated_mm import V1TailGatedMMStrategy
 from .strategies.v2_tail_gated_carry import V2TailGatedCarryStrategy
+from .strategies.v3_tail_gated_mm_hourly_vol import V3TailGatedMMHourlyVolStrategy
+from .strategies.v4_tail_gated_carry_hourly_vol import V4TailGatedCarryHourlyVolStrategy
 from .types import Strategy
 
 GITHUB_REPO_URL = "https://github.com/unarbos/synth"
@@ -24,6 +26,8 @@ _STRATEGY_FACTORIES: tuple[tuple[str, Callable[[], Strategy]], ...] = (
     ("v0_baseline", V0BaselineStrategy),
     ("v1_tail_gated_mm", V1TailGatedMMStrategy),
     ("v2_tail_gated_carry", V2TailGatedCarryStrategy),
+    ("v3_tail_gated_mm_hourly_vol", V3TailGatedMMHourlyVolStrategy),
+    ("v4_tail_gated_carry_hourly_vol", V4TailGatedCarryHourlyVolStrategy),
 )
 
 
