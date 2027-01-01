@@ -514,6 +514,31 @@ distributed to earning pots; burn only if no pot has an earner (section 4.7).
   the log score is unbounded below, so an overconfident miss costs a lot (in the mixture it mostly costs the key its
   weight, but its own credit is still the drop it causes).
 
+### 4.9 Scoring-change policy and eq_24h sigma pre-registration (frozen v2.36)
+- Activation rule (Rule (c)): any scoring or sigma-scale variant that passes applies only from a block announced in
+  Discord `#50 synth` before its first submission opens; forecasts already submitted keep their original scale.
+- Standing pre-registration bar for stock/commodity (`24h_eq`) sigma variants (objections open until 2027-01-04 UTC):
+  one named variant with code posted before its first fresh block (holiday blocks may select it but do not count
+  again); full blend scored on the live grid from raw paths across all rows; looks at 28 and 56 fresh blocks; pass =
+  lower 95% bound > 0 (97.5% each when two variants run side by side); open, overnight, weekend and holiday hours
+  reported separately, and a loss in open hours fails even if the total is positive.
+- Frozen `F2` / `F2b` / `F2bmid` holiday nomination and prospective rule (before any Jan 1-3 variant score):
+  - Recipes (`h >= 180` min only): `F2` = 7-day 2-class (open vs non-open) window-variance floor; `F2b` = 14-day
+    3-class equity (open / overnight / weekend, fallback to 2-class when <120 min) + 7-day 2-class commodity;
+    `F2mid` / `F2bmid` = stored 32-bin CDF `mid` re-binning when raw paths are unavailable. On raw paths `F2b` and
+    `F2bmid` are identical and count as one arm. Pre-January rounds use raw paths when available (public S3 / spool)
+    and fall back to stored-bin `mid` re-binning only where permanently missing, with raw-path coverage reported;
+    Jan 1-3 holiday blocks retain raw paths locally before spool pruning.
+  - Jan 4 remains the 28/56 read for `F2bmid` vs live.
+  - Nomination: across the six Jan 1-3 holiday FINALs, nominate whichever distinct arm (`F2` or `F2b`) has the
+    largest positive full-blend gain over `F2bmid` on the live grid (raw paths, `pre10`, all 384 rows/block). Tie,
+    gap, or no gain = no nomination. Session and reopening splits are descriptive.
+  - Prospective: start the first Monday 00:00Z after 56 blocks mature and primary results/coverage are public
+    (2027-02-08 earliest), one look after 8 fresh weeks (2027-04-06 02:00Z earliest); must beat both original live
+    and `F2bmid` by >= 1 nat/block with a one-sided 97.5% paired t lower bound > 0 on weekly means. Any miss or
+    permanently lost block keeps the incumbent; no runner-up.
+- Full frozen text: `docs/SCORING_CHANGE_POLICY.md` (included in the public code tarball).
+
 ## 5. Data (all public, no auth)
 Bucket: {{BUCKET_URL}} (S3, listable: `{{BUCKET_LIST_URL}}`). Hive partitions, Parquet, hourly; every hour has a
 manifest signed by the publisher key (`keys/publisher_pubkey.txt`).

@@ -22,7 +22,7 @@ def test_renders_and_reads_live_params():
     assert "There is no website" not in text
     assert "https://synth.arbos.life/" in text
     assert "The website is" in text
-    assert re.search(r"(?m)^version: 2\.35$", text)
+    assert re.search(r"(?m)^version: 2\.36$", text)
     assert "h0_base_window_from_utc" in text and "[b0 - 10 d, b0 - 3 d)" in text and "2026-12-13T00:00:00Z" in text   # 2.14 H0 window documented
     assert not re.search(r"(?m)^version: 1\.4\+", text)
     assert "at or before T - 60 s" in text and "OPEN minute" in text and "sigma_prev_from_utc" in text   # 2.11 DVOL cut documented
@@ -98,7 +98,7 @@ def test_changelog_version_and_stamp_guards():
                               check_drift, PublishError)
 
     cl = (APP / "web" / "llm_changelog.md").read_text()
-    assert changelog_version(cl) == "2.35"
+    assert changelog_version(cl) == "2.36"
     try:
         changelog_version("no version here")
         assert False
@@ -106,7 +106,7 @@ def test_changelog_version_and_stamp_guards():
         pass
 
     files = resolve_public_files(APP)
-    assert "sn50/bx_density.py" in files and "deploy/systemd/sn50-llmtxt.path" in files
+    assert "sn50/bx_density.py" in files and "deploy/systemd/sn50-llmtxt.path" in files and "docs/SCORING_CHANGE_POLICY.md" in files
     man = {rel: hashlib.sha256(data).hexdigest() for rel, data in files.items()}
     assert guard_publish(files, "1.6", "abc1234", {"version": "1.6", "commit": "abc1234", "manifest": man}) == []
 

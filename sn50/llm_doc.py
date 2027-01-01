@@ -22,7 +22,7 @@ APP = pathlib.Path(__file__).resolve().parents[1]
 # Files published as the public code. Everything else (load tests, attack drivers, deploy/firewall config,
 # internal research notes, simulated-miner keys tooling) stays private.
 PUBLIC_CODE = [
-    "README.md",
+    "README.md", "docs/SCORING_CHANGE_POLICY.md",
     # the validator: endpoint ingest, submission rules, metagraph sync, CRPS reference scorer, publisher, BX credit and pay,
     # the running BX scorer, the dry-run weights path, the weight setter, and this generator
     "sn50/__init__.py", "sn50/config.py", "sn50/epistula.py", "sn50/ingest.py", "sn50/submission_rules.py",
@@ -725,7 +725,7 @@ def build(app, base_url, chain, bx_latest, ledger_start, validator, bucket_url, 
             f"- Tarball (exact code that scores you): {code_url}",
             f"- sha256: {code_sha} (also at {code_url}.sha256); per-file sha256 list: {base_url}code/MANIFEST.txt",
             f"- Code commit: {git_rev or 'n/a'}. The tarball is built from the files the running services load, at every regeneration.",
-            "- Contents (see MANIFEST.txt for the exact list): README.md; sn50/ (endpoint ingest, Epistula signature",
+            "- Contents (see MANIFEST.txt for the exact list): README.md; docs/SCORING_CHANGE_POLICY.md; sn50/ (endpoint ingest, Epistula signature",
             "  check, submission rules, metagraph sync, CRPS reference scorer, publisher, BX credit and pay in bx*.py, the",
             "  running BX scorer bx_shadow.py, the weight setter, the dry-run weights path, this generator); tests/; tools/push_client.py (reference",
             "  miner client), tools/public_backtest.py, tools/public_replay.py (rebuild credit from the public dump) and tools/public_audit.py; web/ (this file's template and changelog); deploy/systemd/",
