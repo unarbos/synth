@@ -20,7 +20,7 @@ Agreed in `#50 synth` (msg `1588525167645302926`; objections open until 2027-01-
 ## 3. Frozen Recipes: `F2`, `F2b`, `F2mid`, `F2bmid`
 
 Scope: `24h_eq` rows with horizon `h >= 180` minutes only (5m and 30m horizons keep live `sigma_6h`). Assets:
-- **Equities** (`NVDAX`, `GOOGLX`, `TSLAX`, `AAPLX`, `SPCX`, `SP500`): NYSE regular session 09:30-16:00 `America/New_York` (13:00 ET on early-close days `2026-11-27`, `2026-12-24`) = `open`; other weekday time and Sunday >= 18:00 ET = `overnight`; Friday >= 16:00 ET through Sunday < 18:00 ET and NYSE full holidays (`2026-11-26`, `2026-12-25`, `2027-01-01`, `2027-01-18`, `2027-02-15`, `2027-03-26`, `2027-05-31`) = `weekend`.
+- **Equities** (`NVDAX`, `GOOGLX`, `TSLAX`, `AAPLX`, `SPCX`, `SP500`): NYSE regular session 09:30-16:00 US Eastern Time (ET, DST-aware) (13:00 ET on early-close days `2026-11-27`, `2026-12-24`) = `open`; other weekday time and Sunday >= 18:00 ET = `overnight`; Friday >= 16:00 ET through Sunday < 18:00 ET and NYSE full holidays (`2026-11-26`, `2026-12-25`, `2027-01-01`, `2027-01-18`, `2027-02-15`, `2027-03-26`, `2027-05-31`) = `weekend`.
 - **Commodities** (`XAU`, `WTIOIL`): CME Globex Sunday 18:00 ET through Friday 17:00 ET excluding daily break 17:00-18:00 ET = `open`; daily break, weekend, and CME full holidays (`2026-12-25`, `2027-01-01`) = `closed`.
 
 All variance series use the robust trailing 1-minute close series (`bx_data.robust_trailing`, gaps > 15 min skipped). For each round `(a, T)` and horizon `h >= 180` min:
