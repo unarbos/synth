@@ -53,9 +53,64 @@ def hour_range(t0: dt.datetime, t1: dt.datetime):
         t += dt.timedelta(hours=1)
 
 
+
+# --- requester-pays (since 2027-01-01 21:19 UTC): anonymous reads of the SN50 bucket return 403.
+# Bucket URLs are read with signed requests using the caller's own AWS credentials (boto3 if
+# installed, otherwise the AWS CLI), with the requester as payer. Other URLs use plain HTTPS.
+def _sn50_bucket_key(url):
+    from urllib.parse import urlsplit, unquote
+    u = urlsplit(url)
+    host = u.netloc.lower()
+    if host.startswith("sn50-validator-test-450480.s3.") and host.endswith("amazonaws.com"):
+        return "sn50-validator-test-450480", unquote(u.path.lstrip("/"))
+    return None
+
+
+def _sn50_signed_download(bucket, key, tmp):
+    try:
+        import boto3
+    except ImportError:
+        boto3 = None
+    if boto3 is not None:
+        import botocore.exceptions
+        try:
+            boto3.client("s3", region_name="us-east-2").download_file(bucket, key, tmp, ExtraArgs={"RequestPayer": "requester"})
+            return True
+        except botocore.exceptions.ClientError as e:
+            code = str(e.response.get("Error", {}).get("Code", ""))
+            status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 400)
+            if code in ("404", "NoSuchKey", "NotFound"):
+                status = 404
+            raise urllib.error.HTTPError(key, status, code or "s3 error", None, None)
+    import shutil, subprocess
+    if shutil.which("aws"):
+        p = subprocess.run(["aws", "s3api", "get-object", "--bucket", bucket, "--key", key,
+                            "--request-payer", "requester", "--region", "us-east-2", tmp],
+                           capture_output=True, text=True)
+        if p.returncode == 0:
+            return True
+        err = p.stderr or ""
+        if "NoSuchKey" in err or "Not Found" in err or "(404)" in err:
+            raise urllib.error.HTTPError(key, 404, "missing", None, None)
+        raise SystemExit("signed S3 download failed (the SN50 bucket is requester-pays; configure your AWS credentials): " + err.strip()[:300])
+    raise SystemExit("the SN50 bucket is requester-pays: install boto3 or the AWS CLI and configure AWS credentials")
+# --- end requester-pays
+
 def _get(url, dest, timeout=180):
     Path(dest).parent.mkdir(parents=True, exist_ok=True)
     tmp = dest + ".part"
+    bk = _sn50_bucket_key(url)
+    if bk is not None:
+        try:
+            _sn50_signed_download(bk[0], bk[1], tmp)
+        except urllib.error.HTTPError as e:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            if e.code == 404:
+                return False
+            raise
+        os.replace(tmp, dest)
+        return True
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r, open(tmp, "wb") as f:
             while True:

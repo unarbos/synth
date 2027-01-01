@@ -26,7 +26,7 @@ momentum end at minute T//60 - 1, and the DVOL regressors read the last DVOL poi
 (bx.dvol_asof_ms(T); a Deribit 1-minute candle is stamped by its open minute). A model that wants to match a live submission should
 do the same.
 """
-import argparse, glob, hashlib, importlib, json, math, os, sys, urllib.request
+import argparse, glob, hashlib, importlib, json, math, os, sys, urllib.error, urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import numpy as np
 import pyarrow.parquet as pq
@@ -41,6 +41,49 @@ ASSETS_24H = ["BTC", "ETH", "SOL", "XRP", "HYPE", "XAU", "SP500", "NVDAX", "GOOG
 THIN = bx_data.THIN
 
 
+# --- requester-pays (since 2027-01-01 21:19 UTC): anonymous reads of the SN50 bucket return 403.
+# Bucket URLs are read with signed requests using the caller's own AWS credentials (boto3 if
+# installed, otherwise the AWS CLI), with the requester as payer. Other URLs use plain HTTPS.
+def _sn50_bucket_key(url):
+    from urllib.parse import urlsplit, unquote
+    u = urlsplit(url)
+    host = u.netloc.lower()
+    if host.startswith("sn50-validator-test-450480.s3.") and host.endswith("amazonaws.com"):
+        return "sn50-validator-test-450480", unquote(u.path.lstrip("/"))
+    return None
+
+
+def _sn50_signed_download(bucket, key, tmp):
+    try:
+        import boto3
+    except ImportError:
+        boto3 = None
+    if boto3 is not None:
+        import botocore.exceptions
+        try:
+            boto3.client("s3", region_name="us-east-2").download_file(bucket, key, tmp, ExtraArgs={"RequestPayer": "requester"})
+            return True
+        except botocore.exceptions.ClientError as e:
+            code = str(e.response.get("Error", {}).get("Code", ""))
+            status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 400)
+            if code in ("404", "NoSuchKey", "NotFound"):
+                status = 404
+            raise urllib.error.HTTPError(key, status, code or "s3 error", None, None)
+    import shutil, subprocess
+    if shutil.which("aws"):
+        p = subprocess.run(["aws", "s3api", "get-object", "--bucket", bucket, "--key", key,
+                            "--request-payer", "requester", "--region", "us-east-2", tmp],
+                           capture_output=True, text=True)
+        if p.returncode == 0:
+            return True
+        err = p.stderr or ""
+        if "NoSuchKey" in err or "Not Found" in err or "(404)" in err:
+            raise urllib.error.HTTPError(key, 404, "missing", None, None)
+        raise SystemExit("signed S3 download failed (the SN50 bucket is requester-pays; configure your AWS credentials): " + err.strip()[:300])
+    raise SystemExit("the SN50 bucket is requester-pays: install boto3 or the AWS CLI and configure AWS credentials")
+# --- end requester-pays
+
+
 # ------------------------------------------------------------------ fetch
 def _get(url, dest, sha=None):
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -48,6 +91,12 @@ def _get(url, dest, sha=None):
         return False
     tmp = dest + ".part"
     h = hashlib.sha256()
+    bk = _sn50_bucket_key(url)
+    if bk is not None:
+        _sn50_signed_download(bk[0], bk[1], tmp)
+        if sha and _sha256_file(tmp) != sha:
+            os.remove(tmp); raise SystemExit(f"sha256 mismatch for {url}")
+        os.replace(tmp, dest); return True
     with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as f:
         while True:
             b = r.read(1 << 20)

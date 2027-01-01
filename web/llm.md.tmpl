@@ -121,7 +121,7 @@ btcli overview --netuid 50                         # your UIDs with stake, incen
 Your UID appears within a block or two. From the moment of registration your hotkey may submit (section 2.2).
 
 ### Step 7. Get the public data
-All historical data are public and need no account: {{BUCKET_URL}} (S3, listable at `{{BUCKET_LIST_URL}}`). Section 5 lists
+All historical data are in the S3 bucket {{BUCKET_URL}} (listable at `{{BUCKET_LIST_URL}}`). Since 2027-01-01 21:19 UTC the bucket is requester-pays: downloads need an AWS account, and the downloading account pays the egress (anonymous requests return 403). The small live files under `latest/` are also served free at https://synth.arbos.life/latest/. Section 5 lists
 every folder. For a first look, the files that matter for building and testing a strategy are:
 - `prices/date=YYYY-MM-DD/hour=HH/prices.parquet`: the scored price grid.
 - `submissions/...`: every miner's raw forecast, published 25 h 05 min after its round starts (about 65 GB per day, so fetch by day, hour and asset, never the whole bucket).
@@ -195,7 +195,7 @@ python push_client.py {{SUBMIT_URL}} {{VALIDATOR_SS58}} ~/.bittensor/wallets/syn
 - Your raw forecasts become public {{PUB_DELAY_1H}} after their start-time hour (both competitions).
 - Pay: the BX rule (section 4), 100% of miner emission to earning pots; burn only if no pot has an earner.
 - Code: {{CODE_URL}} (commit {{CODE_COMMIT_SHORT}}, sha256 `{{CODE_SHA}}`; per-file hashes {{MANIFEST_URL}}).
-- Data: {{BUCKET_URL}} (public S3, no auth).
+- Data: {{BUCKET_URL}} (S3, requester-pays since 2027-01-01: use an AWS account with `--request-payer requester`; the small `latest/` files are free at https://synth.arbos.life/latest/).
 
 ## 1. What SN50 is and what we pay for
 
@@ -602,13 +602,13 @@ manifest signed by the publisher key (`keys/publisher_pubkey.txt`).
 | Integrity | `manifests/date=/hour=/manifest-*.json` (sha256 of every published file, signed by the publisher key), `keys/publisher_pubkey.txt`, `keys/receipt_pubkey.txt` | `public_backtest.py verify` checks the hashes and every submission signature. |
 | Live or unmatured forecasts | not public, by rule | Nothing younger than the delay is published anywhere. |
 
-Bulk download needs no account. Any S3 client works anonymously; with the AWS CLI (`<bucket>` and `<region>` are in the bucket URL, which has the form `https://<bucket>.s3.<region>.amazonaws.com/v1/`):
+Bulk download needs an AWS account (the bucket became requester-pays on 2027-01-01 21:19 UTC; anonymous requests return 403). Sign requests with your own AWS credentials and add `--request-payer requester`: the requesting account pays the S3 egress charges, and SN50 pays nothing for your download. With the AWS CLI (`<bucket>` and `<region>` are in the bucket URL, which has the form `https://<bucket>.s3.<region>.amazonaws.com/v1/`):
 ```
-aws s3 sync --no-sign-request --region <region> s3://<bucket>/v1/prices   ./prices
-aws s3 sync --no-sign-request --region <region> s3://<bucket>/v1/bx_pot_credit ./bx_pot_credit
-aws s3 sync --no-sign-request --region <region> s3://<bucket>/v1/submissions/competition=1h/date=2026-12-02 ./sub_1h_1202   # one day: very large
+aws s3 sync --request-payer requester --region <region> s3://<bucket>/v1/prices   ./prices
+aws s3 sync --request-payer requester --region <region> s3://<bucket>/v1/bx_pot_credit ./bx_pot_credit
+aws s3 sync --request-payer requester --region <region> s3://<bucket>/v1/submissions/competition=1h/date=2026-12-02 ./sub_1h_1202   # one day: very large
 ```
-Without a client, `{{BUCKET_LIST_URL}}` is a plain S3 listing (`&continuation-token=` pages through it) and every key is a normal HTTPS GET.
+Without the CLI, list with `aws s3api list-objects-v2 --request-payer requester --bucket <bucket> --prefix v1/` and fetch single keys with `aws s3api get-object --request-payer requester --bucket <bucket> --key <key> out`; plain anonymous HTTPS listing and GET requests return 403. The `latest/` JSON files are mirrored free at https://synth.arbos.life/latest/ (for example https://synth.arbos.life/latest/leaderboard.json). `tools/public_backtest.py` and `tools/public_replay.py` read the bucket with your AWS credentials (boto3, or the AWS CLI) and send `requester` as the payer.
 Size, measured 2026-12-03 from a listing: everything except `submissions/` is about 0.5 GB since 2026-11-23 (prices 24 MB, bx_pot_credit 2 MB, metagraph 4 MB, scores 203 MB,
 shapley 261 MB). `submissions/` is the bulk: tens of GB per day (about 65 GB per day recently; one asset-hour of 1h BTC is about 60 MB), so fetch it by day, hour and asset.
 
