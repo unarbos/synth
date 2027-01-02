@@ -209,7 +209,7 @@ def load_existing_parquet(s3, key, local):
             pass
     if s3 is not None and C.BUCKET:
         try:
-            obj = s3.get_object(Bucket=C.BUCKET, Key=C.BUCKET_PREFIX + key)
+            obj = s3.get_object(Bucket=C.BUCKET, Key=C.BUCKET_PREFIX + key, RequestPayer="requester")
             return pq.read_table(io.BytesIO(obj["Body"].read())).to_pydict()
         except Exception:
             return None
@@ -276,12 +276,20 @@ def cmd_applied_weights(upload=True, extra=()):
     return len(added)
 
 
-def _uid_map_from_current(path_or_url):
-    if str(path_or_url).startswith("http"):
-        raw = urllib.request.urlopen(path_or_url, timeout=60).read()
-        t = pq.read_table(io.BytesIO(raw)).to_pydict()
-    else:
-        t = pq.read_table(path_or_url).to_pydict()
+def _s3_get_bytes(key, s3=None):
+    """Signed requester-pays read of one small bucket object."""
+    if s3 is None:
+        import boto3
+        s3 = boto3.client("s3", region_name=C.BUCKET_REGION)
+    obj = s3.get_object(Bucket=C.BUCKET, Key=C.BUCKET_PREFIX + key, RequestPayer="requester")
+    body = obj["Body"]
+    try:
+        return body.read()
+    finally:
+        body.close()
+
+
+def _uid_map_from_table(t):
     out = {}
     n = len(t["uid"])
     for i in range(n):
@@ -299,25 +307,65 @@ def _uid_map_from_current(path_or_url):
     return out, t.get("at_utc", [None])[0], t.get("chain_block", [None])[0]
 
 
+def _uid_map_from_current(path_or_url, s3=None):
+    if str(path_or_url).startswith("http"):
+        if C.BUCKET:
+            raw = _s3_get_bytes("bx_pot_credit/current.parquet", s3)
+        else:
+            raw = urllib.request.urlopen(path_or_url, timeout=60).read()
+        t = pq.read_table(io.BytesIO(raw)).to_pydict()
+    else:
+        t = pq.read_table(path_or_url).to_pydict()
+    return _uid_map_from_table(t)
+
+
+def _uid_map_from_local_credit(path):
+    """Read the public JSON the credit publisher writes alongside current.parquet."""
+    doc = json.loads(Path(path).read_text())
+    rows = doc["rows"]
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("local credit file has no rows")
+    generated = dt.datetime.fromisoformat(doc["generated_utc"].replace("Z", "+00:00"))
+    age = time.time() - generated.timestamp()
+    if age > 3600:
+        raise ValueError(f"local credit file is stale ({int(age)} s old)")
+    fields = ("uid", "hotkey", "final_weight", "credit_trailing", "debt", "ramp", "at_utc", "chain_block")
+    t = {k: [r.get(k) for r in rows] for k in fields}
+    for k in ("uid", "final_weight", "credit_trailing", "debt", "ramp"):
+        if any(k not in r for r in rows):
+            raise ValueError(f"local credit file is missing {k}")
+    return _uid_map_from_table(t)
+
+
 def cmd_bx_leaderboard(upload=True):
     s3 = _s3() if upload else None
-    # Prefer the local copy written by the credit publisher; fall back to the bucket.
+    # Prefer the local copy written by the credit publisher; fall back to a signed bucket read.
     local = C.WWW / "latest" / "bx_pot_credit.json"
-    src = C.WWW / "data" / "current.parquet"  # may not exist
-    bucket_pq = None
-    # current.parquet lives in the bucket under bx_pot_credit/
+    src = C.WWW / "data" / "current.parquet"
     url = os.environ.get("SN50_BUCKET_URL") or (
         f"https://{C.BUCKET}.s3.{C.BUCKET_REGION}.amazonaws.com/{C.BUCKET_PREFIX}" if C.BUCKET else "")
-    if url:
-        url = url.rstrip("/") + "/"
+    result = None
+    if local.is_file():
         try:
-            by_uid, at, block = _uid_map_from_current(url + "bx_pot_credit/current.parquet")
+            result = _uid_map_from_local_credit(local)
+            print(f"{utc()} bx_leaderboard: read local {local}", flush=True)
+        except Exception as e:
+            print(f"{utc()} local credit read failed: {type(e).__name__}: {e}", flush=True)
+    if result is None and src.is_file() and time.time() - src.stat().st_mtime <= 3600:
+        try:
+            result = _uid_map_from_current(src)
+        except Exception as e:
+            print(f"{utc()} local current.parquet read failed: {type(e).__name__}: {e}", flush=True)
+    if result is None:
+        if not url:
+            print(f"{utc()} no local credit data and no bucket URL for current.parquet", flush=True)
+            return 0
+        try:
+            result = _uid_map_from_current(url.rstrip("/") + "/bx_pot_credit/current.parquet", s3=s3)
         except Exception as e:
             print(f"{utc()} current.parquet read failed: {type(e).__name__}: {e}", flush=True)
             return 0
-    else:
-        print(f"{utc()} no bucket URL for current.parquet", flush=True)
-        return 0
+    by_uid, at, block = result
     applied = load_last_good() or {}
     avec = applied.get("weights") or {}
     rows = []

@@ -77,11 +77,43 @@ def submissions_key(comp: str, h: datetime, asset: str) -> str:
 
 
 def make_public_checker(base_url: str, workers: int = 16, timeout: float = 30.0):
-    """part_ok(comp, h, asset) -> bool: anonymous HTTP HEAD on the public bucket (what any miner sees)."""
+    """part_ok(comp, h, asset) -> bool: partition is past its publication delay and exists in the bucket.
+
+    The bucket is requester-pays, so existence is checked with signed HEAD requests (no object download).
+    """
     base = base_url if base_url.endswith("/") else base_url + "/"
+    from urllib.parse import urlparse
+    parsed = urlparse(base)
+    own_bucket = bool(C.BUCKET) and parsed.netloc in (
+        f"{C.BUCKET}.s3.{C.BUCKET_REGION}.amazonaws.com",
+        f"{C.BUCKET}.s3.amazonaws.com",
+    ) and parsed.path == "/" + C.BUCKET_PREFIX
+    client = None
+    if own_bucket:
+        import boto3
+        from botocore.config import Config
+        client = boto3.client("s3", region_name=C.BUCKET_REGION,
+                              config=Config(connect_timeout=timeout, read_timeout=timeout,
+                                            max_pool_connections=max(10, workers),
+                                            retries={"max_attempts": 3, "mode": "standard"}))
 
     def one(args):
         comp, h, asset = args
+        if datetime.now(timezone.utc) < hour_public_at(h):
+            return False
+        if client is not None:
+            from botocore.exceptions import ClientError
+            try:
+                client.head_object(Bucket=C.BUCKET, Key=C.BUCKET_PREFIX + submissions_key(comp, h, asset),
+                                   RequestPayer="requester")
+                return True
+            except ClientError as e:
+                code = str(e.response.get("Error", {}).get("Code", ""))
+                status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if code in ("404", "NoSuchKey", "NotFound") or status == 404:
+                    return False
+                # Do not silently treat an access or credential failure as an unpublished partition.
+                raise
         req = urllib.request.Request(base + submissions_key(comp, h, asset), method="HEAD")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:

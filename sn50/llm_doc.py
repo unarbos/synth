@@ -32,7 +32,7 @@ PUBLIC_CODE = [
     "sn50/bx_binned_export.py", "sn50/bx_em_weights.py", "sn50/prune_carryover.json",
     "tests/test_bx.py", "tests/test_bx_straddle.py", "tests/test_llm_doc.py", "tests/test_publication_embargo.py", "tests/test_redteam_fixes.py",
     "tests/test_weight_setter.py",
-    "tests/test_partition.py", "tests/test_bx_pot_credit_publish.py", "tests/test_bx_binned_export.py", "tests/test_public_replay.py", "tests/test_bx_em_weights.py",
+    "tests/test_partition.py", "tests/test_bx_pot_credit_publish.py", "tests/test_bx_binned_export.py", "tests/test_public_replay.py", "tests/test_bx_em_weights.py", "tests/test_requester_pays.py",
     "tools/push_client.py", "tools/public_backtest.py", "tools/public_replay.py", "tools/public_audit.py", "tools/bx_runtime.py", "tools/bx_nullshare.py", "tools/bx_shadow_offline.py",
     "web/llm.md.tmpl", "web/llm_changelog.md",
     "site/generators/payouts_json.py", "tests/test_payouts_json.py",

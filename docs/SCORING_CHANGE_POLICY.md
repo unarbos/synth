@@ -6,6 +6,7 @@ Frozen on 2027-01-01 (v2.36), before any 2027-01-01..2027-01-03 holiday block va
 
 - Any scoring or sigma-scale variant that passes its pre-registered bar applies only from a block start announced in Discord `#50 synth` before that block's first submission opens.
 - Forecasts already submitted keep their original scale. No finalized or already-submitted block is retroactively rescaled or rescored.
+- A trial with its own frozen file keeps the switch rule of that file.
 
 ## 2. Standing Pre-Registration Bar for Stock/Commodity (`24h_eq`) Sigma Variants
 
